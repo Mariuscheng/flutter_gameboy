@@ -4,6 +4,7 @@
 *.pyc
 *.swp
 .DS_Store
+Thumbs.db
 .atom/
 .build/
 .buildlog/
@@ -18,11 +19,6 @@ migrate_working_dir/
 *.iws
 .idea/
 
-# The .vscode folder contains launch configuration and tasks you configure in
-# VS Code which you may wish to be included in version control, so this line
-# is commented out by default.
-#.vscode/
-
 # Flutter/Dart/Pub related
 **/doc/api/
 **/ios/Flutter/.last_build_id
@@ -31,7 +27,6 @@ migrate_working_dir/
 .flutter-plugins-dependencies
 .pub-cache/
 .pub/
-/build/
 
 # Symbolication related
 app.*.symbols
@@ -45,8 +40,8 @@ app.*.map.json
 /android/app/release
 
 # Rust related
-/rust/target/
 **/*.rs.bk
+*.pdb
 
 # ROMs and saves
 *.gb
@@ -91,8 +86,9 @@ scripts/
 test.exe
 tests.exe
 
-# 除錯設定與除錯輸出
+# 除錯設定、工具暫存與除錯輸出
 /.vscode/
+/.github/modernize/
 /out/
 *.ppm
 
@@ -100,7 +96,6 @@ tests.exe
 **/build/
 **/target/
 **/.gradle/
-**/.cxx/
 
 # 測試用 ROM（第三方程式與商業 ROM，不上傳）
 /rom/

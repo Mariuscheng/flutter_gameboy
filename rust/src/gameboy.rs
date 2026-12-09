@@ -6,7 +6,6 @@ use crate::joypad::Joypad;
 use crate::mmu::{IoHandler, Mmu};
 use crate::ppu::Ppu;
 use crate::timer::Timer;
-use std::time::Instant;
 
 /// 這條指令會做幾次資料匯流排存取（不含程式計數器與堆疊）。
 ///
@@ -113,52 +112,20 @@ impl From<std::io::Error> for GameBoyError {
     }
 }
 
-/// Game Boy interrupt types
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum InterruptType {
-    VBlank,
-    LcdStat,
-    Timer,
-    Serial,
-    Joypad,
-}
-
-/// Joypad interrupt delay tracking
-#[derive(Debug)]
-struct JoypadInterruptDelay {
-    cycles_remaining: u8,
-}
-
-/// Interrupt handler
-#[derive(Debug)]
-pub struct InterruptHandler {
-    pub ie_register: u8,
-    pub if_register: u8,
-    joypad_interrupt_delay: Option<JoypadInterruptDelay>,
-}
-
 struct GameBoyIoWrapper {
     ppu: *mut Ppu,
     apu: *mut Apu,
     timer: *mut Timer,
     joypad: *mut Joypad,
-    interrupt_handler: *mut InterruptHandler,
 }
 
 impl GameBoyIoWrapper {
-    fn new(
-        ppu: *mut Ppu,
-        apu: *mut Apu,
-        timer: *mut Timer,
-        joypad: *mut Joypad,
-        interrupt_handler: *mut InterruptHandler,
-    ) -> Self {
+    fn new(ppu: *mut Ppu, apu: *mut Apu, timer: *mut Timer, joypad: *mut Joypad) -> Self {
         GameBoyIoWrapper {
             ppu,
             apu,
             timer,
             joypad,
-            interrupt_handler,
         }
     }
 }
@@ -174,6 +141,7 @@ unsafe fn write_if_present<T, F: FnOnce(&mut T)>(pointer: *mut T, f: F) {
 impl IoHandler for GameBoyIoWrapper {
     fn read_io(&self, address: u16) -> u8 {
         // 子系統以 `Option` 表示「是否已接上」，避免每個分支重複 `is_null` 判斷。
+        // 0xFF0F (IF) 與 0xFFFF (IE) 由 MMU 直接作為單一事實來源管理，不經由 IoHandler。
         unsafe {
             match address {
                 0xFF00 => self.joypad.as_ref().map_or(0xFF, |joypad| {
@@ -198,14 +166,6 @@ impl IoHandler for GameBoyIoWrapper {
                     .ppu
                     .as_ref()
                     .map_or(0, |ppu| ppu.read_register(address)),
-                0xFF0F => self
-                    .interrupt_handler
-                    .as_ref()
-                    .map_or(0xE0, |handler| handler.if_register | 0xE0),
-                0xFFFF => self
-                    .interrupt_handler
-                    .as_ref()
-                    .map_or(0, |handler| handler.ie_register),
                 _ => 0,
             }
         }
@@ -215,7 +175,7 @@ impl IoHandler for GameBoyIoWrapper {
         unsafe {
             match address {
                 0xFF00 => write_if_present(self.joypad, |joypad| {
-                    joypad.write_register(value);
+                    joypad.write_register(value, interrupt_flags);
                     log_ff00_write(
                         value,
                         joypad.read_register(),
@@ -233,12 +193,6 @@ impl IoHandler for GameBoyIoWrapper {
                 0xFF40..=0xFF4B => write_if_present(self.ppu, |ppu| {
                     ppu.write_register(address, value, interrupt_flags);
                 }),
-                0xFF0F => write_if_present(self.interrupt_handler, |handler| {
-                    handler.if_register = value | 0xE0;
-                }),
-                0xFFFF => write_if_present(self.interrupt_handler, |handler| {
-                    handler.ie_register = value;
-                }),
                 _ => {}
             }
         }
@@ -253,8 +207,6 @@ pub struct GameBoy {
     pub apu: Apu,
     pub timer: Timer,
     pub joypad: Joypad,
-    pub interrupt_handler: InterruptHandler,
-    #[allow(dead_code)]
     pub cycles: u64,
 }
 
@@ -267,7 +219,6 @@ impl GameBoy {
             apu: Apu::new(),
             timer: Timer::new(),
             joypad: Joypad::new(),
-            interrupt_handler: InterruptHandler::new(),
             cycles: 0,
         });
 
@@ -276,22 +227,12 @@ impl GameBoy {
         let apu_ptr = std::ptr::addr_of_mut!(gb.apu);
         let timer_ptr = std::ptr::addr_of_mut!(gb.timer);
         let joypad_ptr = std::ptr::addr_of_mut!(gb.joypad);
-        let interrupt_handler_ptr = std::ptr::addr_of_mut!(gb.interrupt_handler);
 
-        let io_wrapper = GameBoyIoWrapper::new(
-            ppu_ptr,
-            apu_ptr,
-            timer_ptr,
-            joypad_ptr,
-            interrupt_handler_ptr,
-        );
+        let io_wrapper = GameBoyIoWrapper::new(ppu_ptr, apu_ptr, timer_ptr, joypad_ptr);
         gb.mmu.set_io_handler(Box::new(io_wrapper));
 
         // 讓 MMU 能依 PPU mode 套用 VRAM/OAM CPU 存取限制
         gb.mmu.set_ppu(ppu_ptr);
-
-        // 設置組件間的引用
-        gb.joypad.set_interrupt_handler(interrupt_handler_ptr);
 
         // 設置初始硬體狀態 (模擬啟動後狀態)
         gb.mmu.write_byte(0xFFFF, 0x00); // 關閉所有中斷
@@ -304,19 +245,18 @@ impl GameBoy {
 
     // 載入 ROM
     pub fn load_rom(&mut self, path: &str) -> Result<(), GameBoyError> {
+        let bytes = std::fs::read(path).map_err(|source| GameBoyError::RomLoad {
+            path: path.to_string(),
+            source: Box::new(source),
+        })?;
+
         self.mmu
-            .load_rom_from_bytes(std::fs::read(path).unwrap())
-            .map_err(|e| GameBoyError::RomLoad {
+            .load_rom_from_bytes(bytes)
+            .map_err(|source| GameBoyError::RomLoad {
                 path: path.to_string(),
-                source: e,
+                source,
             })?;
 
-        self.interrupt_handler.auto_configure_for_game(
-            std::path::Path::new(path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(""),
-        );
         Ok(())
     }
 
@@ -328,8 +268,6 @@ impl GameBoy {
                 source: e,
             })?;
 
-        self.interrupt_handler
-            .auto_configure_for_game("Memory Emulator");
         Ok(())
     }
 
@@ -346,14 +284,29 @@ impl GameBoy {
 
     // 執行到一幀完成（進入 VBlank）為止，確保畫面呈現穩定
     pub fn run_frame(&mut self) {
+        const CYCLES_PER_FRAME: u32 = 70_224;
+        const MAX_FRAME_CYCLES: u32 = CYCLES_PER_FRAME * 2;
+
         // 清掉上一幀可能殘留的 ready
         let _ = self.ppu.take_frame_ready();
 
-        // 以「進入 VBlank 的升緣」作為幀完成訊號：不會被指令邊界漏掉
+        let mut frame_cycles: u32 = 0;
+
+        // 以「進入 VBlank 的升緣」作為幀完成訊號：不會被指令邊界漏掉。
+        // 若 ROM 關閉 LCD 或反覆開關導致長時間無 VBlank，以週期上限防止無限迴圈。
         loop {
-            let _ = self.step_cpu_with_timing();
+            let cycles = self.step_cpu_with_timing();
+            self.cycles = self.cycles.saturating_add(u64::from(cycles));
+            frame_cycles = frame_cycles.saturating_add(cycles);
 
             if self.ppu.take_frame_ready() {
+                break;
+            }
+
+            let lcd_disabled = (self.ppu.lcdc & 0x80) == 0;
+            if (lcd_disabled && frame_cycles >= CYCLES_PER_FRAME)
+                || frame_cycles >= MAX_FRAME_CYCLES
+            {
                 break;
             }
         }
@@ -364,12 +317,9 @@ impl GameBoy {
     }
 
     fn consume_external_interrupts(&mut self) {
-        let external_flags = self.interrupt_handler.if_register;
-        if external_flags != 0 {
-            let merged_if = self.mmu.read_byte(0xFF0F) | external_flags | 0xE0;
-            self.mmu.write_byte(0xFF0F, merged_if);
-            self.mmu.if_reg = merged_if;
-            self.interrupt_handler.if_register = 0;
+        if self.joypad.take_interrupt() {
+            let merged_if = self.mmu.read_byte(0xFF0F) | 0x10 | 0xE0;
+            self.write_if(merged_if);
         }
     }
 
@@ -610,98 +560,6 @@ impl GameBoy {
     }
 }
 
-impl InterruptHandler {
-    pub fn new() -> Self {
-        Self {
-            ie_register: 0,
-            if_register: 0xE0,
-            joypad_interrupt_delay: None,
-        }
-    }
-
-    pub fn has_pending_interrupts(&self) -> bool {
-        (self.ie_register & self.if_register & 0x1F) != 0
-    }
-
-    pub fn get_highest_priority_interrupt(&self) -> Option<(InterruptType, u16)> {
-        let pending = self.ie_register & self.if_register & 0x1F;
-        if pending == 0 {
-            return None;
-        }
-
-        // Game Boy 中斷優先級：VBlank > LCD > Timer > Serial > Joypad
-        for bit in 0..5 {
-            if (pending & (1 << bit)) != 0 {
-                let interrupt_type = match bit {
-                    0 => InterruptType::VBlank,
-                    1 => InterruptType::LcdStat,
-                    2 => InterruptType::Timer,
-                    3 => InterruptType::Serial,
-                    4 => InterruptType::Joypad,
-                    _ => continue,
-                };
-                let vector = match bit {
-                    0 => 0x40,
-                    1 => 0x48,
-                    2 => 0x50,
-                    3 => 0x58,
-                    4 => 0x60,
-                    _ => 0,
-                };
-                return Some((interrupt_type, vector));
-            }
-        }
-        None
-    }
-
-    pub fn trigger_interrupt(&mut self, interrupt_type: InterruptType) {
-        let bit = match interrupt_type {
-            InterruptType::VBlank => 0,
-            InterruptType::LcdStat => 1,
-            InterruptType::Timer => 2,
-            InterruptType::Serial => 3,
-            InterruptType::Joypad => 4,
-        };
-
-        self.if_register = (self.if_register | (1 << bit)) | 0xE0;
-    }
-
-    pub fn process_joypad_interrupt_delay(&mut self) -> bool {
-        if let Some(ref mut delay) = self.joypad_interrupt_delay {
-            delay.cycles_remaining = delay.cycles_remaining.saturating_sub(1);
-            if delay.cycles_remaining == 0 {
-                self.if_register = (self.if_register | 0x10) | 0xE0;
-                self.joypad_interrupt_delay = None;
-                return true;
-            }
-        }
-        false
-    }
-
-    pub fn clear_interrupt_flag(&mut self, interrupt_type: InterruptType) {
-        let bit = match interrupt_type {
-            InterruptType::VBlank => 0,
-            InterruptType::LcdStat => 1,
-            InterruptType::Timer => 2,
-            InterruptType::Serial => 3,
-            InterruptType::Joypad => 4,
-        };
-        self.if_register = (self.if_register & !(1 << bit)) | 0xE0;
-    }
-
-    pub fn acknowledge_interrupt(&mut self, interrupt_type: InterruptType, _start_time: Instant) {
-        self.clear_interrupt_flag(interrupt_type);
-    }
-
-    pub fn auto_configure_for_game(&mut self, _rom_filename: &str) {}
-}
-
-impl Default for InterruptHandler {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::GameBoy;
@@ -712,15 +570,13 @@ mod tests {
     fn joypad_interrupt_is_forwarded_into_mmu_if_register() {
         let mut gameboy = GameBoy::new();
 
-        gameboy.joypad.write_register(0x20);
-        gameboy.joypad.set_key(JoypadKey::Right, true);
-
-        assert_eq!(gameboy.interrupt_handler.if_register & 0x10, 0x10);
+        gameboy.mmu.write_byte(0xFF00, 0x20);
+        assert!(gameboy.joypad.set_key(JoypadKey::Right, true));
 
         gameboy.consume_external_interrupts();
 
         assert_eq!(gameboy.mmu.read_byte(0xFF0F) & 0x10, 0x10);
-        assert_eq!(gameboy.interrupt_handler.if_register & 0x1F, 0x00);
+        assert!(!gameboy.joypad.take_interrupt());
     }
 
     #[test]
@@ -753,5 +609,48 @@ mod tests {
         assert_eq!(cycles, 20);
         assert_eq!(gameboy.cpu.state, CpuState::Running);
         assert_eq!(gameboy.cpu.pc, 0x60);
+    }
+
+    #[test]
+    fn load_rom_returns_error_when_file_missing() {
+        let mut gameboy = GameBoy::new();
+        let result = gameboy.load_rom("definitely_nonexistent_rom_path_12345.gb");
+        assert!(matches!(result, Err(super::GameBoyError::RomLoad { .. })));
+    }
+
+    #[test]
+    fn run_frame_terminates_when_lcd_is_disabled() {
+        let mut gameboy = GameBoy::new();
+        let mut rom = vec![0x00u8; 0x8000];
+        // 0x0100: JR -2（無限迴圈，方便測試關螢幕時是否會在單幀預算結束後返回）
+        rom[0x0100] = 0x18;
+        rom[0x0101] = 0xFE;
+        gameboy.load_rom_from_bytes(rom).unwrap();
+        gameboy.mmu.write_byte(0xFF40, 0x00); // 關閉 LCD
+
+        gameboy.run_frame();
+
+        assert!(gameboy.cycles >= 70_224);
+        assert!(gameboy.cycles < 70_300);
+    }
+
+    #[test]
+    fn run_frame_advances_cycles_when_lcd_is_enabled() {
+        let mut gameboy = GameBoy::new();
+        let mut rom = vec![0x00u8; 0x8000];
+        // 0x0100: JR -2
+        rom[0x0100] = 0x18;
+        rom[0x0101] = 0xFE;
+        gameboy.load_rom_from_bytes(rom).unwrap();
+
+        gameboy.run_frame();
+        let first_frame_cycles = gameboy.cycles;
+        // 初始 LY=0，進入 VBlank (LY=144) 約需 144 * 456 = 65,664 T-cycles
+        assert!(first_frame_cycles >= 65_664);
+
+        gameboy.run_frame();
+        let second_frame_delta = gameboy.cycles - first_frame_cycles;
+        // 後續每幀 154 * 456 = 70,224 T-cycles
+        assert!((70_224..=70_248).contains(&second_frame_delta));
     }
 }

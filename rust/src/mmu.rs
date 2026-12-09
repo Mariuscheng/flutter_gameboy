@@ -112,9 +112,12 @@ impl Mmu {
     // 給 PPU/DMA 內部使用：不受 CPU-side VRAM/OAM 存取限制影響
     pub fn read_byte_ppu(&self, address: u16) -> u8 {
         match address {
-            0x0000..=0x3FFF => self.rom[address as usize], // ROM Bank 0
+            0x0000..=0x3FFF => self.rom.get(address as usize).copied().unwrap_or(0xFF), // ROM Bank 0
             0x4000..=0x7FFF => {
                 // ROM Bank 1-N (MBC1)
+                if self.rom.is_empty() {
+                    return 0xFF;
+                }
                 let bank = if self.mbc_type == 0 { 1 } else { self.rom_bank };
                 let addr = (bank as usize * 0x4000) + (address as usize - 0x4000);
                 self.rom[addr % self.rom.len()]
@@ -446,49 +449,67 @@ impl Mmu {
         &mut self,
         rom_data: Vec<u8>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        // 重新分配 self.rom 以處理不同大小的 ROM (MBC)
+        const MIN_ROM_SIZE: usize = 0x8000;
+        if rom_data.len() < MIN_ROM_SIZE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "ROM too small: {} bytes (minimum {} bytes required)",
+                    rom_data.len(),
+                    MIN_ROM_SIZE
+                ),
+            )
+            .into());
+        }
+
+        // 重新分配 self.rom 以處理不同大小的 ROM (MBC)，並重置分頁與外部 RAM 狀態
         self.rom = rom_data;
+        self.mbc_type = 0;
+        self.rom_bank = 1;
+        self.ram_bank = 0;
+        self.ram_state = EnableState::Disabled;
+        self.banking_mode = 0;
+        self.ext_ram.clear();
 
         // 檢查 MBC 與 RAM 大小
-        if self.rom.len() > 0x149 {
-            match self.rom[0x147] {
-                1..=3 => self.mbc_type = 1,       // MBC1
-                5..=6 => self.mbc_type = 2,       // MBC2
-                0x0F..=0x13 => self.mbc_type = 3, // MBC3
-                _ => self.mbc_type = 0,
-            }
+        match self.rom[0x147] {
+            1..=3 => self.mbc_type = 1,       // MBC1
+            5..=6 => self.mbc_type = 2,       // MBC2
+            0x0F..=0x13 => self.mbc_type = 3, // MBC3
+            _ => self.mbc_type = 0,
+        }
 
-            let ram_size = match self.rom[0x149] {
-                0x01 => 2 * 1024,
-                0x02 => 8 * 1024,
-                0x03 => 32 * 1024,
-                0x04 => 128 * 1024,
-                0x05 => 64 * 1024,
-                _ => 0,
-            };
+        let ram_size = match self.rom[0x149] {
+            0x01 => 2 * 1024,
+            0x02 => 8 * 1024,
+            0x03 => 32 * 1024,
+            0x04 => 128 * 1024,
+            0x05 => 64 * 1024,
+            _ => 0,
+        };
 
-            if ram_size > 0 {
-                self.ext_ram = vec![0; ram_size];
-                self.load_save_file();
-            }
+        if ram_size > 0 {
+            self.ext_ram = vec![0; ram_size];
         }
 
         Ok(())
     }
 
-    pub fn load_save_file(&mut self) {
-        if let Ok(data) = std::fs::read("save.sav") {
-            let len = data.len().min(self.ext_ram.len());
-            self.ext_ram[..len].copy_from_slice(&data[..len]);
+    pub fn load_save_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        if self.ext_ram.is_empty() {
+            return Ok(());
         }
+        let data = std::fs::read(path)?;
+        let len = data.len().min(self.ext_ram.len());
+        self.ext_ram[..len].copy_from_slice(&data[..len]);
+        Ok(())
     }
 
-    pub fn save_external_ram(&self) {
-        if !self.ext_ram.is_empty()
-            && let Err(e) = std::fs::write("save.sav", &self.ext_ram)
-        {
-            eprintln!("存檔失敗: {}", e);
+    pub fn save_external_ram(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if self.ext_ram.is_empty() {
+            return Ok(());
         }
+        std::fs::write(path, &self.ext_ram)
     }
 
     // 執行 OAM DMA 傳輸 (0xFF46)
@@ -527,5 +548,56 @@ mod tests {
         assert_eq!(mmu.if_reg & 0x08, 0x08);
         assert_eq!(mmu.serial_control & 0x80, 0x00);
         assert_eq!(mmu.serial_output, "A");
+    }
+
+    #[test]
+    fn load_rom_rejects_empty_or_too_small_rom() {
+        let mut mmu = Mmu::new();
+
+        assert!(mmu.load_rom_from_bytes(Vec::new()).is_err());
+        assert!(mmu.load_rom_from_bytes(vec![0; 0x100]).is_err());
+        // 載入失敗後不得破壞既有 ROM 緩衝區
+        assert_eq!(mmu.rom.len(), 0x8000);
+    }
+
+    #[test]
+    fn read_byte_ppu_does_not_panic_on_empty_or_short_rom() {
+        let mut mmu = Mmu::new();
+        mmu.rom.clear();
+
+        assert_eq!(mmu.read_byte_ppu(0x0000), 0xFF);
+        assert_eq!(mmu.read_byte_ppu(0x4000), 0xFF);
+
+        mmu.rom = vec![0xAA; 16];
+        assert_eq!(mmu.read_byte_ppu(0x0000), 0xAA);
+        assert_eq!(mmu.read_byte_ppu(0x0100), 0xFF);
+    }
+
+    #[test]
+    fn save_and_load_external_ram_uses_explicit_path() {
+        let mut mmu = Mmu::new();
+        let mut rom = vec![0u8; 0x8000];
+        rom[0x147] = 0x03; // MBC1 + RAM + BATTERY
+        rom[0x149] = 0x02; // 8KB RAM
+        mmu.load_rom_from_bytes(rom.clone()).unwrap();
+        mmu.ext_ram[0] = 0x42;
+        mmu.ext_ram[1] = 0x99;
+
+        let path = std::env::temp_dir().join(format!(
+            "flutter_gameboy_mmu_save_test_{}.sav",
+            std::process::id()
+        ));
+        mmu.save_external_ram(&path).unwrap();
+
+        let mut loaded = Mmu::new();
+        loaded.load_rom_from_bytes(rom).unwrap();
+        // 載入 ROM 本身不應自動讀入任何外部存檔
+        assert_eq!(loaded.ext_ram[0], 0x00);
+
+        loaded.load_save_file(&path).unwrap();
+        assert_eq!(loaded.ext_ram[0], 0x42);
+        assert_eq!(loaded.ext_ram[1], 0x99);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

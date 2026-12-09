@@ -1,6 +1,5 @@
 // Joypad (按鍵輸入) - 處理玩家輸入
 
-use crate::gameboy::InterruptHandler;
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
@@ -16,7 +15,9 @@ pub struct Joypad {
     // 精確狀態追蹤
     pub key_states: [KeyState; 8], // 8個按鍵的狀態
     pub debounce_filter: DebounceFilter,
-    pub interrupt_handler: Option<*mut InterruptHandler>,
+
+    // 外部按鍵事件（新按下）產生的待合併 Joypad 中斷請求
+    pending_interrupt: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -86,13 +87,15 @@ impl Joypad {
             select: 0x30,         // 預設為不選取 (11)
             key_states,
             debounce_filter: DebounceFilter::default(),
-            interrupt_handler: None,
+            pending_interrupt: false,
         }
     }
 
-    /// 設置中斷處理器以進行優化的中斷處理
-    pub fn set_interrupt_handler(&mut self, handler: *mut InterruptHandler) {
-        self.interrupt_handler = Some(handler);
+    /// 取出並清除外部按鍵事件累積的 Joypad 中斷請求
+    pub fn take_interrupt(&mut self) -> bool {
+        let pending = self.pending_interrupt;
+        self.pending_interrupt = false;
+        pending
     }
 
     /// 輔助函數：更新位元狀態
@@ -124,23 +127,19 @@ impl Joypad {
         upper | keys
     }
 
-    pub fn write_register(&mut self, value: u8) {
+    pub fn write_register(&mut self, value: u8, interrupt_flags: &mut u8) {
         let old_res = self.read_register();
 
         // 只允許寫入位元 4 和 5
         self.select = value & 0x30;
 
         let new_res = self.read_register();
-        let should_trigger_interrupt = (old_res & !new_res & 0x0F) != 0;
-        if should_trigger_interrupt && let Some(handler_ptr) = self.interrupt_handler {
-            unsafe {
-                use crate::gameboy::InterruptType;
-                (*handler_ptr).trigger_interrupt(InterruptType::Joypad);
-            }
+        if (old_res & !new_res & 0x0F) != 0 {
+            *interrupt_flags |= 0x10;
         }
     }
 
-    // 更新按鍵狀態 (由外部轉送，如 SDL3)
+    // 更新按鍵狀態（由外部輸入層轉送）
     // 按下時 bit 設為 0，放開時設為 1，返回是否觸發中斷
     pub fn set_key(&mut self, key: JoypadKey, pressed: bool) -> bool {
         let key_index = key.as_index();
@@ -169,11 +168,8 @@ impl Joypad {
         // 真機上 Joypad interrupt 會在「新按下」時喚醒 CPU，
         // 不應該依賴當下 select row，否則 select=0x30 時無法被按鍵喚醒。
         let should_trigger_interrupt = pressed && !previous_pressed;
-        if should_trigger_interrupt && let Some(handler_ptr) = self.interrupt_handler {
-            unsafe {
-                use crate::gameboy::InterruptType;
-                (*handler_ptr).trigger_interrupt(InterruptType::Joypad);
-            }
+        if should_trigger_interrupt {
+            self.pending_interrupt = true;
         }
 
         should_trigger_interrupt
@@ -183,47 +179,40 @@ impl Joypad {
 #[cfg(test)]
 mod tests {
     use super::{Joypad, JoypadKey};
-    use crate::gameboy::InterruptHandler;
 
     #[test]
     fn pressing_selected_key_requests_joypad_interrupt_immediately() {
         let mut joypad = Joypad::new();
-        let mut interrupt_handler = InterruptHandler::new();
-        joypad.set_interrupt_handler(&mut interrupt_handler as *mut InterruptHandler);
+        let mut if_reg = 0xE0;
 
-        joypad.write_register(0x20);
-        joypad.set_key(JoypadKey::Right, true);
-
-        assert_eq!(interrupt_handler.if_register & 0x10, 0x10);
+        joypad.write_register(0x20, &mut if_reg);
+        assert!(joypad.set_key(JoypadKey::Right, true));
+        assert!(joypad.take_interrupt());
+        assert!(!joypad.take_interrupt());
     }
 
     #[test]
     fn selecting_pressed_key_row_requests_joypad_interrupt() {
         let mut joypad = Joypad::new();
-        let mut interrupt_handler = InterruptHandler::new();
-        joypad.set_interrupt_handler(&mut interrupt_handler as *mut InterruptHandler);
+        let mut if_reg = 0xE0;
 
-        joypad.set_key(JoypadKey::Start, true);
-        assert_eq!(interrupt_handler.if_register & 0x10, 0x10);
+        assert!(joypad.set_key(JoypadKey::Start, true));
+        assert!(joypad.take_interrupt());
 
-        interrupt_handler.if_register = 0xE0;
+        joypad.write_register(0x10, &mut if_reg);
 
-        joypad.write_register(0x10);
-
-        assert_eq!(interrupt_handler.if_register & 0x10, 0x10);
+        assert_eq!(if_reg & 0x10, 0x10);
     }
 
     #[test]
     fn pressing_key_without_selected_row_still_requests_joypad_interrupt() {
         let mut joypad = Joypad::new();
-        let mut interrupt_handler = InterruptHandler::new();
-        joypad.set_interrupt_handler(&mut interrupt_handler as *mut InterruptHandler);
 
         assert_eq!(joypad.read_register(), 0xFF);
 
-        joypad.set_key(JoypadKey::Down, true);
+        assert!(joypad.set_key(JoypadKey::Down, true));
 
-        assert_eq!(interrupt_handler.if_register & 0x10, 0x10);
+        assert!(joypad.take_interrupt());
         assert_eq!(joypad.read_register(), 0xFF);
     }
 }

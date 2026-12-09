@@ -6,7 +6,6 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::panic::{self, AssertUnwindSafe};
 use std::{
     collections::VecDeque,
-    fs,
     sync::{Arc, Mutex},
 };
 
@@ -175,7 +174,10 @@ impl AudioOutputState {
 
     fn fill_f32_buffer(&mut self, data: &mut [f32]) {
         let shared_buffer_handle = Arc::clone(&self.shared_buffer);
-        let mut shared_buffer = shared_buffer_handle.lock().unwrap();
+        let Ok(mut shared_buffer) = shared_buffer_handle.lock() else {
+            data.fill(0.0);
+            return;
+        };
         for frame in data.chunks_mut(self.channels) {
             let sample = self.next_output_sample(&mut shared_buffer);
             for channel in frame.iter_mut() {
@@ -186,7 +188,10 @@ impl AudioOutputState {
 
     fn fill_i16_buffer(&mut self, data: &mut [i16]) {
         let shared_buffer_handle = Arc::clone(&self.shared_buffer);
-        let mut shared_buffer = shared_buffer_handle.lock().unwrap();
+        let Ok(mut shared_buffer) = shared_buffer_handle.lock() else {
+            data.fill(0);
+            return;
+        };
         for frame in data.chunks_mut(self.channels) {
             let sample = (self.next_output_sample(&mut shared_buffer) * i16::MAX as f32) as i16;
             for channel in frame.iter_mut() {
@@ -197,7 +202,10 @@ impl AudioOutputState {
 
     fn fill_u16_buffer(&mut self, data: &mut [u16]) {
         let shared_buffer_handle = Arc::clone(&self.shared_buffer);
-        let mut shared_buffer = shared_buffer_handle.lock().unwrap();
+        let Ok(mut shared_buffer) = shared_buffer_handle.lock() else {
+            data.fill(u16::MAX / 2);
+            return;
+        };
         for frame in data.chunks_mut(self.channels) {
             let normalized = (self.next_output_sample(&mut shared_buffer) * 0.5) + 0.5;
             let sample = (normalized.clamp(0.0, 1.0) * u16::MAX as f32) as u16;
@@ -252,9 +260,17 @@ impl GameBoyEmulator {
     }
 
     pub fn new_from_path(path: String) -> Result<Self, String> {
-        let rom_bytes =
-            fs::read(&path).map_err(|error| format!("Failed to read ROM '{}': {}", path, error))?;
-        Self::new(rom_bytes)
+        let mut gb = GameBoy::new();
+        gb.load_rom(&path).map_err(|e| e.to_string())?;
+
+        let (audio_player, audio_tx) = initialize_audio();
+
+        Ok(Self {
+            core: gb,
+            _audio_player: audio_player,
+            audio_buffer: audio_tx,
+            last_input_revision: 0,
+        })
     }
 
     pub fn step_frame(&mut self) {
@@ -291,8 +307,8 @@ impl GameBoyEmulator {
     }
 
     fn apply_button_state(&mut self, button: ButtonType, pressed: bool) {
-        // Joypad internally calls trigger_interrupt() if edge detected,
-        // which accumulates into self.core.interrupt_handler.if_register.
+        // Joypad internally records pending_interrupt on edge detection,
+        // which GameBoy merges into MMU IF (0xFF0F) before stepping the CPU.
         self.core.joypad.set_key(button.into(), pressed);
     }
 
@@ -534,5 +550,30 @@ mod tests {
         output.fill_f32_buffer(&mut buffer);
 
         assert!(buffer.iter().all(|sample| (*sample - 0.75).abs() < 0.001));
+    }
+
+    #[test]
+    fn poisoned_audio_mutex_outputs_silence_without_panicking() {
+        let shared_buffer = Arc::new(Mutex::new(SharedAudioBuffer::new(8)));
+        let poisoned_clone = Arc::clone(&shared_buffer);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_clone.lock().unwrap();
+            panic!("poison mutex intentionally");
+        })
+        .join();
+
+        let mut output = AudioOutputState::new(shared_buffer, 44_100, 44_100, 2);
+
+        let mut f32_buf = [0.5f32; 4];
+        output.fill_f32_buffer(&mut f32_buf);
+        assert_eq!(f32_buf, [0.0; 4]);
+
+        let mut i16_buf = [1234i16; 4];
+        output.fill_i16_buffer(&mut i16_buf);
+        assert_eq!(i16_buf, [0; 4]);
+
+        let mut u16_buf = [0u16; 4];
+        output.fill_u16_buffer(&mut u16_buf);
+        assert_eq!(u16_buf, [u16::MAX / 2; 4]);
     }
 }

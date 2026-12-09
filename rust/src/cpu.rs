@@ -86,7 +86,6 @@ pub struct Cpu {
 #[derive(Debug)]
 pub struct Registers {
     pub a: u8,
-    pub f: u8,
     pub b: u8,
     pub c: u8,
     pub d: u8,
@@ -110,7 +109,6 @@ impl Cpu {
             sp: 0xFFFE, // 堆疊起始位址
             registers: Registers {
                 a: 0x01,
-                f: 0xB0,
                 b: 0x00,
                 c: 0x13,
                 d: 0x00,
@@ -449,7 +447,6 @@ impl Cpu {
         } else {
             FlagState::Clear
         };
-        self.registers.f = value & 0xF0;
     }
 
     pub fn b(&self) -> u8 {
@@ -541,4 +538,25 @@ pub fn load_opcodes() -> std::io::Result<Opcodes> {
 #[test]
 fn test_load_opcodes() {
     load_opcodes().unwrap();
+}
+
+#[test]
+fn flags_are_single_source_of_truth_for_f_register() {
+    let mut cpu = Cpu::new();
+    assert_eq!(cpu.f(), 0xB0);
+
+    cpu.set_f(0x5F); // 低 4 位在硬體上恆為 0
+    assert_eq!(cpu.f(), 0x50);
+    assert!(!cpu.get_flag_z());
+    assert!(cpu.get_flag_n());
+    assert!(!cpu.get_flag_h());
+    assert!(cpu.get_flag_c());
+
+    cpu.set_flag_z(true);
+    cpu.set_flag_n(false);
+    cpu.set_flag_h(true);
+    assert_eq!(cpu.f(), 0xB0);
+
+    cpu.set_af(0x12FF);
+    assert_eq!(cpu.get_af(), 0x12F0);
 }
