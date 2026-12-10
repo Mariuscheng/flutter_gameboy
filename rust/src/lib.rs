@@ -1,10 +1,14 @@
 mod apu;
 mod cpu;
 pub mod gameboy;
+pub mod gamepad;
 mod instructions;
 pub mod joypad;
 mod mmu;
+pub mod net_link;
 pub mod ppu;
+pub mod serial;
+mod switch_pro_hid;
 mod timer;
 
 pub mod api;

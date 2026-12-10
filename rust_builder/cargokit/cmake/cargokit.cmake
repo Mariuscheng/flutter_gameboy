@@ -60,12 +60,19 @@ function(apply_cargokit target manifest_dir lib_name any_symbol_name)
         execute_process(COMMAND chmod +x "${CARGOKIT_BUILD_TOOL}")
     endif()
 
+    file(GLOB_RECURSE _CARGOKIT_RUST_INPUTS CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/${manifest_dir}/src/*.rs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/${manifest_dir}/Cargo.toml"
+        "${CMAKE_CURRENT_SOURCE_DIR}/${manifest_dir}/Cargo.lock"
+    )
+
     # Using generators in custom command is only supported in CMake 3.20+
     if (CMAKE_CONFIGURATION_TYPES AND ${CMAKE_VERSION} VERSION_LESS "3.20.0")
         foreach(CONFIG IN LISTS CMAKE_CONFIGURATION_TYPES)
             add_custom_command(
                 OUTPUT
                 "${CMAKE_CURRENT_BINARY_DIR}/${CONFIG}/${CARGOKIT_LIB_FULL_NAME}"
+                DEPENDS ${_CARGOKIT_RUST_INPUTS}
                 COMMAND ${CMAKE_COMMAND} -E env ${CARGOKIT_ENV}
                 "${CARGOKIT_BUILD_TOOL}" build-cmake
                 VERBATIM
@@ -75,6 +82,7 @@ function(apply_cargokit target manifest_dir lib_name any_symbol_name)
         add_custom_command(
             OUTPUT
             ${OUTPUT_LIB}
+            DEPENDS ${_CARGOKIT_RUST_INPUTS}
             COMMAND ${CMAKE_COMMAND} -E env ${CARGOKIT_ENV}
             "${CARGOKIT_BUILD_TOOL}" build-cmake
             VERBATIM

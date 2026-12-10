@@ -1,6 +1,16 @@
 use crate::cpu::{CpuState, InterruptMasterState};
 use crate::gameboy::GameBoy;
+pub use crate::gamepad::{
+    GamepadButtonBindingInfo, GamepadCapturedInput, GamepadDeviceInfo, GamepadProfileInfo,
+};
+use crate::gamepad::{
+    GamepadState, InputMerger, begin_shared_gamepad_capture, detect_connected_gamepads_once,
+    get_shared_gamepad_profile, list_shared_gamepads, poll_shared_gamepad,
+    poll_shared_gamepad_capture, reset_shared_gamepad_profile, set_shared_gamepad_binding,
+    shared_gamepad_state,
+};
 use crate::joypad::JoypadKey;
+use crate::net_link::{NetLinkController, NetLinkState, RomIdentity, RomMatchPolicy};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 #[cfg(target_os = "android")]
 use std::panic::{self, AssertUnwindSafe};
@@ -77,12 +87,15 @@ const AUDIO_QUEUE_SECONDS: f32 = 0.35;
 #[cfg(not(target_os = "android"))]
 const AUDIO_QUEUE_SECONDS: f32 = 0.18;
 
+#[flutter_rust_bridge::frb(opaque)]
 #[allow(missing_debug_implementations)]
 pub struct GameBoyEmulator {
     core: Box<GameBoy>,
     _audio_player: Option<AudioPlayer>,
     audio_buffer: Option<SharedAudioBufferHandle>,
-    last_input_revision: i32,
+    input_merger: InputMerger,
+    gamepad_enabled: bool,
+    net_link: NetLinkController,
 }
 
 struct AudioPlayer {
@@ -255,7 +268,9 @@ impl GameBoyEmulator {
             core: gb,
             _audio_player: audio_player,
             audio_buffer: audio_tx,
-            last_input_revision: 0,
+            input_merger: InputMerger::default(),
+            gamepad_enabled: true,
+            net_link: NetLinkController::new(),
         })
     }
 
@@ -269,11 +284,14 @@ impl GameBoyEmulator {
             core: gb,
             _audio_player: audio_player,
             audio_buffer: audio_tx,
-            last_input_revision: 0,
+            input_merger: InputMerger::default(),
+            gamepad_enabled: true,
+            net_link: NetLinkController::new(),
         })
     }
 
     pub fn step_frame(&mut self) {
+        let _ = self.poll_gamepad();
         self.core.step_frame();
 
         // Output audio
@@ -287,61 +305,104 @@ impl GameBoyEmulator {
         }
     }
 
-    pub fn get_frame_buffer(&self) -> Vec<u8> {
-        let present = self.core.get_present_framebuffer();
-        let mut rgba = Vec::with_capacity(160 * 144 * 4);
-        for &pixel in present {
-            let (r, g, b) = match pixel {
-                0 => (155, 188, 15), // Lightest
-                1 => (139, 172, 15), // Light gray
-                2 => (48, 98, 48),   // Dark gray
-                3 => (15, 56, 15),   // Darkest
-                _ => (0, 0, 0),
-            };
-            rgba.push(r);
-            rgba.push(g);
-            rgba.push(b);
-            rgba.push(255); // Alpha
+    pub fn set_gamepad_enabled(&mut self, enabled: bool) {
+        self.gamepad_enabled = enabled;
+        if !enabled {
+            let combined_mask = self.input_merger.set_gamepad_mask(0);
+            self.apply_combined_mask(combined_mask);
         }
-        rgba
     }
 
-    fn apply_button_state(&mut self, button: ButtonType, pressed: bool) {
+    pub fn poll_gamepad(&mut self) -> GamepadStatus {
+        let (state, raw_mask) = poll_shared_gamepad();
+        let effective_mask = if self.gamepad_enabled { raw_mask } else { 0 };
+        let combined_mask = self.input_merger.set_gamepad_mask(effective_mask);
+        self.apply_combined_mask(combined_mask);
+        state.into()
+    }
+
+    pub fn gamepad_state(&self) -> GamepadStatus {
+        shared_gamepad_state().into()
+    }
+
+    pub fn list_connected_gamepads(&self) -> Vec<GamepadDeviceInfo> {
+        list_shared_gamepads()
+    }
+
+    pub fn start_net_host(
+        &mut self,
+        bind_addr: String,
+        room_code: String,
+        strict_rom_match: bool,
+    ) -> Result<String, String> {
+        let rom_identity = RomIdentity::from_rom(&self.core.mmu.rom, self.core.console_mode);
+        let policy = if strict_rom_match {
+            RomMatchPolicy::Strict
+        } else {
+            RomMatchPolicy::PromptCrossVersion
+        };
+        let local_addr =
+            self.net_link
+                .start_host(&bind_addr, room_code, rom_identity, policy)?;
+        self.core
+            .set_serial_backend(Box::new(self.net_link.create_serial_bridge()));
+        Ok(local_addr.to_string())
+    }
+
+    pub fn start_net_join(&mut self, target_addr: String, room_code: String) -> Result<(), String> {
+        let rom_identity = RomIdentity::from_rom(&self.core.mmu.rom, self.core.console_mode);
+        self.net_link
+            .start_join(target_addr, room_code, rom_identity)?;
+        self.core
+            .set_serial_backend(Box::new(self.net_link.create_serial_bridge()));
+        Ok(())
+    }
+
+    pub fn respond_net_peer_confirmation(&self, accept: bool) {
+        self.net_link.respond_peer_confirmation(accept);
+    }
+
+    pub fn stop_net_link(&mut self) {
+        self.net_link.disconnect();
+        self.core.disconnect_serial();
+    }
+
+    pub fn net_link_status(&self) -> NetLinkStatus {
+        self.net_link.state().into()
+    }
+
+    pub fn get_frame_buffer(&self) -> Vec<u8> {
+        self.core.get_present_framebuffer().to_vec()
+    }
+
+    fn apply_combined_mask(&mut self, combined_mask: u8) {
         // Joypad internally records pending_interrupt on edge detection,
         // which GameBoy merges into MMU IF (0xFF0F) before stepping the CPU.
-        self.core.joypad.set_key(button.into(), pressed);
+        for button in ALL_BUTTONS {
+            self.core
+                .joypad
+                .set_key(button.into(), (combined_mask & button.mask()) != 0);
+        }
     }
 
     pub fn press_button(&mut self, button: ButtonType) {
-        self.apply_button_state(button, true);
+        let combined_mask = self.input_merger.set_ui_button(button, true);
+        self.apply_combined_mask(combined_mask);
     }
 
     pub fn release_button(&mut self, button: ButtonType) {
-        self.apply_button_state(button, false);
+        let combined_mask = self.input_merger.set_ui_button(button, false);
+        self.apply_combined_mask(combined_mask);
     }
 
     pub fn sync_buttons(&mut self, pressed_mask: u8, revision: i32) {
-        if revision < self.last_input_revision {
+        let Some(combined_mask) = self.input_merger.sync_ui_mask(pressed_mask, revision) else {
             return;
-        }
-        self.last_input_revision = revision;
-
-        for button in [
-            ButtonType::A,
-            ButtonType::B,
-            ButtonType::Start,
-            ButtonType::Select,
-            ButtonType::Up,
-            ButtonType::Down,
-            ButtonType::Left,
-            ButtonType::Right,
-        ] {
-            let mask = button.mask();
-            self.apply_button_state(button, (pressed_mask & mask) != 0);
-        }
+        };
+        self.apply_combined_mask(combined_mask);
 
         log_sync_buttons(
-            pressed_mask,
+            combined_mask,
             revision,
             self.core.joypad.read_register(),
             self.core.joypad.action_keys,
@@ -353,6 +414,178 @@ impl GameBoyEmulator {
             self.core.mmu.ie,
             self.core.mmu.read_byte(0xFF0F),
         );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GamepadStatusKind {
+    UnsupportedPlatform,
+    Disconnected,
+    Connected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GamepadStatus {
+    pub kind: GamepadStatusKind,
+    pub device_name: Option<String>,
+    pub pressed_mask: u8,
+}
+
+impl From<GamepadState> for GamepadStatus {
+    fn from(state: GamepadState) -> Self {
+        match state {
+            GamepadState::UnsupportedPlatform => Self {
+                kind: GamepadStatusKind::UnsupportedPlatform,
+                device_name: None,
+                pressed_mask: 0,
+            },
+            GamepadState::Disconnected => Self {
+                kind: GamepadStatusKind::Disconnected,
+                device_name: None,
+                pressed_mask: 0,
+            },
+            GamepadState::Connected { device_name, mask } => Self {
+                kind: GamepadStatusKind::Connected,
+                device_name: Some(device_name),
+                pressed_mask: mask,
+            },
+        }
+    }
+}
+
+pub fn detect_connected_gamepads() -> Vec<GamepadDeviceInfo> {
+    detect_connected_gamepads_once()
+}
+
+pub fn poll_desktop_gamepad_status() -> GamepadStatus {
+    let (state, _) = poll_shared_gamepad();
+    state.into()
+}
+
+pub fn get_gamepad_profile(device_key: String, device_name: String) -> GamepadProfileInfo {
+    get_shared_gamepad_profile(&device_key, &device_name)
+}
+
+pub fn set_gamepad_button_binding(
+    device_key: String,
+    device_name: String,
+    button: ButtonType,
+    binding_id: String,
+) -> Result<GamepadProfileInfo, String> {
+    set_shared_gamepad_binding(&device_key, &device_name, button, &binding_id)
+}
+
+pub fn reset_gamepad_profile(
+    device_key: String,
+    device_name: String,
+) -> Result<GamepadProfileInfo, String> {
+    reset_shared_gamepad_profile(&device_key, &device_name)
+}
+
+pub fn begin_gamepad_capture() {
+    begin_shared_gamepad_capture();
+}
+
+pub fn poll_gamepad_capture() -> Option<GamepadCapturedInput> {
+    poll_shared_gamepad_capture()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetLinkStatusKind {
+    Disconnected,
+    Hosting,
+    Connecting,
+    AwaitingPeerConfirmation,
+    Connected,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetLinkStatus {
+    pub kind: NetLinkStatusKind,
+    pub bind_addr: Option<String>,
+    pub room_code: Option<String>,
+    pub target_addr: Option<String>,
+    pub peer_rom_title: Option<String>,
+    pub peer_mode: Option<String>,
+    pub rtt_ms: u32,
+    pub error_message: Option<String>,
+}
+
+impl From<NetLinkState> for NetLinkStatus {
+    fn from(state: NetLinkState) -> Self {
+        match state {
+            NetLinkState::Disconnected => Self {
+                kind: NetLinkStatusKind::Disconnected,
+                bind_addr: None,
+                room_code: None,
+                target_addr: None,
+                peer_rom_title: None,
+                peer_mode: None,
+                rtt_ms: 0,
+                error_message: None,
+            },
+            NetLinkState::Hosting {
+                bind_addr,
+                room_code,
+            } => Self {
+                kind: NetLinkStatusKind::Hosting,
+                bind_addr: Some(bind_addr),
+                room_code: Some(room_code),
+                target_addr: None,
+                peer_rom_title: None,
+                peer_mode: None,
+                rtt_ms: 0,
+                error_message: None,
+            },
+            NetLinkState::Connecting { target_addr } => Self {
+                kind: NetLinkStatusKind::Connecting,
+                bind_addr: None,
+                room_code: None,
+                target_addr: Some(target_addr),
+                peer_rom_title: None,
+                peer_mode: None,
+                rtt_ms: 0,
+                error_message: None,
+            },
+            NetLinkState::AwaitingPeerConfirmation {
+                peer_rom_title,
+                peer_mode,
+            } => Self {
+                kind: NetLinkStatusKind::AwaitingPeerConfirmation,
+                bind_addr: None,
+                room_code: None,
+                target_addr: None,
+                peer_rom_title: Some(peer_rom_title),
+                peer_mode: Some(peer_mode),
+                rtt_ms: 0,
+                error_message: None,
+            },
+            NetLinkState::Connected {
+                peer_rom_title,
+                peer_mode,
+                rtt_ms,
+            } => Self {
+                kind: NetLinkStatusKind::Connected,
+                bind_addr: None,
+                room_code: None,
+                target_addr: None,
+                peer_rom_title: Some(peer_rom_title),
+                peer_mode: Some(peer_mode),
+                rtt_ms,
+                error_message: None,
+            },
+            NetLinkState::Failed { reason } => Self {
+                kind: NetLinkStatusKind::Failed,
+                bind_addr: None,
+                room_code: None,
+                target_addr: None,
+                peer_rom_title: None,
+                peer_mode: None,
+                rtt_ms: 0,
+                error_message: Some(reason),
+            },
+        }
     }
 }
 
@@ -460,8 +693,7 @@ fn initialize_audio_impl() -> (Option<AudioPlayer>, Option<SharedAudioBufferHand
     (audio_player, audio_buffer)
 }
 
-#[allow(missing_debug_implementations)]
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ButtonType {
     A,
     B,
@@ -473,8 +705,19 @@ pub enum ButtonType {
     Right,
 }
 
+pub(crate) const ALL_BUTTONS: [ButtonType; 8] = [
+    ButtonType::A,
+    ButtonType::B,
+    ButtonType::Start,
+    ButtonType::Select,
+    ButtonType::Up,
+    ButtonType::Down,
+    ButtonType::Left,
+    ButtonType::Right,
+];
+
 impl ButtonType {
-    fn mask(self) -> u8 {
+    pub(crate) fn mask(self) -> u8 {
         match self {
             ButtonType::A => 1 << 0,
             ButtonType::B => 1 << 1,

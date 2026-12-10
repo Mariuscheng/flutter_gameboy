@@ -12,12 +12,10 @@ pub fn handle_nop(_cpu: &mut Cpu, _opcode: &crate::cpu::Opcode) {
 
 /// 處理 STOP 指令
 pub fn handle_stop(cpu: &mut Cpu, mmu: &mut Mmu, _opcode: &crate::cpu::Opcode) {
-    // STOP 指令 - 停止 CPU
-    // 讀取 n8 操作數但不使用
+    // STOP 指令 - 讀取 n8 操作數（硬體上通常為 0x00）
     let _operand = cpu.fetch_byte(mmu);
-    // STOP 不改變旗標
-    // 在真實的 Game Boy 中，這會停止 CPU 直到發生中斷
-    // 在模擬器中，我們可以簡單地繼續執行
+    // CGB 在 KEY1 (0xFF4D) bit 0 為 1 時，STOP 會執行 1x <-> 2x 速度切換而非永久停機
+    let _switched = mmu.try_speed_switch();
 }
 
 /// 處理 DI 指令 (停用中斷)

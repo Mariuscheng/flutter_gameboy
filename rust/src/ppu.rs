@@ -1,6 +1,24 @@
 // PPU (Picture Processing Unit) - Game Boy 圖形處理器
 
-use crate::mmu::EnableState;
+use crate::gameboy::ConsoleMode;
+use crate::mmu::{EnableState, Mmu};
+
+pub const SCREEN_WIDTH: usize = 160;
+pub const SCREEN_HEIGHT: usize = 144;
+pub const FRAMEBUFFER_RGBA_LEN: usize = SCREEN_WIDTH * SCREEN_HEIGHT * 4;
+
+pub const DMG_PALETTE_RGBA: [[u8; 4]; 4] = [
+    [155, 188, 15, 255], // Lightest
+    [139, 172, 15, 255], // Light gray
+    [48, 98, 48, 255],   // Dark gray
+    [15, 56, 15, 255],   // Darkest
+];
+
+fn fill_rgba_buffer(buffer: &mut [u8], rgba: [u8; 4]) {
+    for pixel in buffer.as_chunks_mut::<4>().0 {
+        *pixel = rgba;
+    }
+}
 
 /// 精靈大小
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,10 +76,10 @@ pub struct Ppu {
     // OAM 搜索結果 - 當前掃描線的可見精靈 (最多 10 個)
     pub oam_sprites: Vec<(usize, Sprite)>, // (OAM索引, 精靈)
 
-    // 畫面緩衝區 - 160x144 像素，每個像素 2 位元 (0-3)
+    // 畫面緩衝區 - 160x144 像素，RGBA8888（每像素 4 bytes）
     pub framebuffer: Vec<u8>,
 
-    // 用於呈現的穩定幀緩衝（在進入 VBlank 時快照）
+    // 用於呈現的穩定幀緩衝（在進入 VBlank 時快照，RGBA8888）
     present_buffer: Vec<u8>,
 
     // 內部狀態追蹤 - 用於 STAT 中斷升緣觸發檢測
@@ -81,6 +99,15 @@ pub struct Ppu {
     // mode 2 期間，PPU 目前正在讀取的 OAM row（位元組位移，OAM 每 row 8 bytes）。
     // 不在 mode 2 時為 None；OAM corruption bug 會用到。
     pub oam_row: Option<u16>,
+
+    // CGB 色彩模式與調色盤 RAM (BCPS/BCPD, OCPS/OCPD, OPRI)
+    pub console_mode: ConsoleMode,
+    pub bg_palette_index: u8,
+    pub bg_cram: [u8; 64],
+    pub obj_palette_index: u8,
+    pub obj_cram: [u8; 64],
+    pub opri: u8,
+    entered_hblank: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -99,6 +126,10 @@ impl Default for Ppu {
 
 impl Ppu {
     pub fn new() -> Self {
+        let mut framebuffer = vec![0; FRAMEBUFFER_RGBA_LEN];
+        fill_rgba_buffer(&mut framebuffer, DMG_PALETTE_RGBA[0]);
+        let present_buffer = framebuffer.clone();
+
         Ppu {
             lcdc: 0x91, // 預設值
             stat: 0x85, // 預設值
@@ -115,15 +146,41 @@ impl Ppu {
             mode: LcdMode::OamSearch,
             dots: 0,
             oam_sprites: Vec::new(),
-            framebuffer: vec![0; 160 * 144], // 160x144 像素
-            present_buffer: vec![0; 160 * 144],
+            framebuffer,
+            present_buffer,
             prev_stat_irq: None,
             window_line_counter: 0,
             window_triggered: false,
             frame_ready: false,
             line_length: 456,
             oam_row: None,
+            console_mode: ConsoleMode::Dmg,
+            bg_palette_index: 0,
+            bg_cram: [0xFF; 64],
+            obj_palette_index: 0,
+            obj_cram: [0xFF; 64],
+            opri: 0,
+            entered_hblank: false,
         }
+    }
+
+    pub fn set_console_mode(&mut self, mode: ConsoleMode) {
+        self.console_mode = mode;
+        self.bg_palette_index = 0;
+        self.obj_palette_index = 0;
+        self.bg_cram = [0xFF; 64];
+        self.obj_cram = [0xFF; 64];
+        self.opri = if matches!(mode, ConsoleMode::Cgb { dmg_compat: false }) {
+            0
+        } else {
+            1
+        };
+    }
+
+    pub fn take_entered_hblank(&mut self) -> bool {
+        let entered = self.entered_hblank;
+        self.entered_hblank = false;
+        entered
     }
 
     // 讀取並清除幀完成旗標
@@ -135,6 +192,45 @@ impl Ppu {
 
     pub fn get_present_framebuffer(&self) -> &[u8] {
         &self.present_buffer
+    }
+
+    fn cram_rgba(cram: &[u8; 64], palette: u8, color_idx: u8) -> [u8; 4] {
+        let offset = usize::from(palette & 0x07) * 8 + usize::from(color_idx & 0x03) * 2;
+        let rgb555 = u16::from_le_bytes([cram[offset], cram[offset + 1]]);
+        let r5 = (rgb555 & 0x1F) as u8;
+        let g5 = ((rgb555 >> 5) & 0x1F) as u8;
+        let b5 = ((rgb555 >> 10) & 0x1F) as u8;
+        [
+            (r5 << 3) | (r5 >> 2),
+            (g5 << 3) | (g5 >> 2),
+            (b5 << 3) | (b5 >> 2),
+            255,
+        ]
+    }
+
+    fn read_cram_byte(&self, cram: &[u8; 64], index_reg: u8) -> u8 {
+        if !self.console_mode.is_cgb() {
+            return 0xFF;
+        }
+        if (self.lcdc & 0x80) != 0 && self.mode == LcdMode::PixelTransfer {
+            return 0xFF;
+        }
+        cram[usize::from(index_reg & 0x3F)]
+    }
+
+    fn write_cram_byte(
+        lcd_enabled_mode3: bool,
+        cram: &mut [u8; 64],
+        index_reg: &mut u8,
+        value: u8,
+    ) {
+        let idx = usize::from(*index_reg & 0x3F);
+        if !lcd_enabled_mode3 {
+            cram[idx] = value;
+        }
+        if (*index_reg & 0x80) != 0 {
+            *index_reg = (*index_reg & 0x80) | ((*index_reg + 1) & 0x3F);
+        }
     }
 
     // 讀取 LCD 寄存器
@@ -152,12 +248,30 @@ impl Ppu {
             0xFF49 => self.obp1,
             0xFF4A => self.wy,
             0xFF4B => self.wx,
+            0xFF68 => {
+                if self.console_mode.is_cgb() {
+                    self.bg_palette_index | 0x40
+                } else {
+                    0xFF
+                }
+            }
+            0xFF69 => self.read_cram_byte(&self.bg_cram, self.bg_palette_index),
+            0xFF6A => {
+                if self.console_mode.is_cgb() {
+                    self.obj_palette_index | 0x40
+                } else {
+                    0xFF
+                }
+            }
+            0xFF6B => self.read_cram_byte(&self.obj_cram, self.obj_palette_index),
+            0xFF6C if self.console_mode.is_cgb() => 0xFE | (self.opri & 0x01),
             _ => 0xFF,
         }
     }
 
     // 寫入 LCD 寄存器
     pub fn write_register(&mut self, addr: u16, value: u8, interrupt_flags: &mut u8) {
+        let lcd_enabled_mode3 = (self.lcdc & 0x80) != 0 && self.mode == LcdMode::PixelTransfer;
         match addr {
             0xFF40 => {
                 let old_lcdc = self.lcdc;
@@ -168,9 +282,15 @@ impl Ppu {
                         self.dots = 0;
                         self.mode = LcdMode::HBlank;
                         self.stat = (self.stat & 0xFC) | (LcdMode::HBlank as u8);
-                        self.framebuffer.fill(0);
+                        let clear_rgba = if self.console_mode.is_cgb() {
+                            [255, 255, 255, 255]
+                        } else {
+                            DMG_PALETTE_RGBA[0]
+                        };
+                        fill_rgba_buffer(&mut self.framebuffer, clear_rgba);
                         self.oam_row = None;
                         self.line_length = 456;
+                        self.entered_hblank = false;
                     }
                     (false, true) => {
                         self.ly = 0;
@@ -180,6 +300,7 @@ impl Ppu {
                         self.mode = LcdMode::OamSearch;
                         self.stat = (self.stat & 0xFC) | (LcdMode::OamSearch as u8);
                         self.oam_row = None;
+                        self.entered_hblank = false;
                     }
                     _ => {}
                 }
@@ -202,6 +323,37 @@ impl Ppu {
             0xFF49 => self.obp1 = value,
             0xFF4A => self.wy = value,
             0xFF4B => self.wx = value,
+            0xFF68 => {
+                if self.console_mode.is_cgb() {
+                    self.bg_palette_index = value & 0xBF;
+                }
+            }
+            0xFF69 => {
+                if self.console_mode.is_cgb() {
+                    Self::write_cram_byte(
+                        lcd_enabled_mode3,
+                        &mut self.bg_cram,
+                        &mut self.bg_palette_index,
+                        value,
+                    );
+                }
+            }
+            0xFF6A => {
+                if self.console_mode.is_cgb() {
+                    self.obj_palette_index = value & 0xBF;
+                }
+            }
+            0xFF6B => {
+                if self.console_mode.is_cgb() {
+                    Self::write_cram_byte(
+                        lcd_enabled_mode3,
+                        &mut self.obj_cram,
+                        &mut self.obj_palette_index,
+                        value,
+                    );
+                }
+            }
+            0xFF6C if self.console_mode.is_cgb() => self.opri = value & 0x01,
             _ => {}
         }
     }
@@ -243,6 +395,8 @@ impl Ppu {
 
         if mode == LcdMode::OamSearch {
             self.oam_sprites.clear();
+        } else if mode == LcdMode::HBlank {
+            self.entered_hblank = true;
         }
 
         self.update_stat(interrupt_flags);
@@ -283,6 +437,12 @@ impl Ppu {
 
     // 在 OAM 搜索結束後對精靈進行排序
     fn sort_sprites(&mut self) {
+        if self.console_mode.is_cgb() && (self.opri & 0x01) == 0 {
+            // CGB 模式依 OAM 索引順序決定優先權
+            self.oam_sprites.sort_by_key(|(oam_idx, _)| *oam_idx);
+            return;
+        }
+
         // DMG 優先級規則：
         // 1. X 座標較小的精靈優先（在前面）
         // 2. X 座標相同時，OAM 索引較小的優先
@@ -396,8 +556,56 @@ impl Ppu {
         }
     }
 
+    fn sample_bg_tile_pixel(
+        mmu: &Mmu,
+        map_base: u16,
+        tile_data_8000: bool,
+        px_x: u8,
+        px_y: u8,
+        is_cgb: bool,
+    ) -> (u8, u8, bool) {
+        let tile_x = u16::from(px_x / 8);
+        let tile_y = u16::from(px_y / 8);
+        let tile_addr = map_base + (tile_y * 32) + tile_x;
+        let tile_index = mmu.read_vram_bank(0, tile_addr);
+
+        let (palette_num, tile_vram_bank, x_flip, y_flip, bg_priority) = if is_cgb {
+            let attr = mmu.read_vram_bank(1, tile_addr);
+            (
+                attr & 0x07,
+                (attr >> 3) & 0x01,
+                (attr & 0x20) != 0,
+                (attr & 0x40) != 0,
+                (attr & 0x80) != 0,
+            )
+        } else {
+            (0, 0, false, false, false)
+        };
+
+        let tile_data_addr = if tile_data_8000 {
+            0x8000u16 + (u16::from(tile_index) * 16)
+        } else {
+            let signed_index = tile_index as i8 as i32;
+            (0x9000i32 + (signed_index * 16)) as u16
+        };
+
+        let raw_line = px_y % 8;
+        let tile_line = u16::from(if y_flip { 7 - raw_line } else { raw_line });
+        let line_addr = tile_data_addr + (tile_line * 2);
+        let low_byte = mmu.read_vram_bank(tile_vram_bank, line_addr);
+        let high_byte = mmu.read_vram_bank(tile_vram_bank, line_addr + 1);
+
+        let pixel_x = px_x % 8;
+        let bit_index = if x_flip { pixel_x } else { 7 - pixel_x };
+        let low_bit = (low_byte >> bit_index) & 0x01;
+        let high_bit = (high_byte >> bit_index) & 0x01;
+        let color_idx = (high_bit << 1) | low_bit;
+
+        (color_idx, palette_num, bg_priority)
+    }
+
     // 渲染當前掃描線 - 背景 + 視窗 + 精靈
-    fn render_scanline(&mut self, mmu: &crate::mmu::Mmu) {
+    fn render_scanline(&mut self, mmu: &Mmu) {
         if self.ly >= 144 {
             return;
         }
@@ -411,6 +619,7 @@ impl Ppu {
         let bgp = self.bgp;
         let obp0 = self.obp0;
         let obp1 = self.obp1;
+        let is_cgb = matches!(self.console_mode, ConsoleMode::Cgb { dmg_compat: false });
 
         let bg_enabled = (lcdc & 0x01) != 0;
         let sprite_enabled = (lcdc & 0x02) != 0;
@@ -418,13 +627,13 @@ impl Ppu {
         let sprite_size_16 = (lcdc & 0x04) != 0;
 
         // 更新視窗觸發鎖存器 (WY condition)
-        // 一旦 LY >= WY 且視窗/BG 啟用，鎖存器設定並保持到幀結束
-        if window_enabled && bg_enabled && ly >= wy {
+        // CGB 模式下 LCDC.0 改為 Master Priority，不再關閉背景與視窗
+        if window_enabled && (is_cgb || bg_enabled) && ly >= wy {
             self.window_triggered = true;
         }
 
         // 檢查此掃描線是否渲染視窗：鎖存器已設定 且 視窗當前啟用
-        let render_window = self.window_triggered && window_enabled && bg_enabled;
+        let render_window = self.window_triggered && window_enabled && (is_cgb || bg_enabled);
 
         let bg_map_base: u16 = if (lcdc & 0x08) != 0 { 0x9C00 } else { 0x9800 };
         let win_map_base: u16 = if (lcdc & 0x40) != 0 { 0x9C00 } else { 0x9800 };
@@ -439,73 +648,40 @@ impl Ppu {
 
         for x in 0..160u8 {
             let mut bg_color_idx: u8 = 0;
-            let mut final_color: u8 = 0;
+            let mut bg_priority = false;
+            let mut final_rgba = DMG_PALETTE_RGBA[0];
             let mut used_window = false;
 
-            if bg_enabled {
-                // 檢查此像素是否在視窗內
-                if render_window && (x as i16 >= wx as i16 - 7) {
-                    // 視窗像素
-                    let win_x = (x as i16 - (wx as i16 - 7)) as u8;
-                    let win_y = window_line;
-
-                    let tile_x = win_x / 8;
-                    let tile_y = win_y / 8;
-                    let tile_addr = win_map_base + (tile_y as u16 * 32) + tile_x as u16;
-                    let tile_index = mmu.read_byte_ppu(tile_addr);
-
-                    let tile_data_addr = if tile_data_8000 {
-                        0x8000u16 + (tile_index as u16 * 16)
-                    } else {
-                        let signed_index = tile_index as i8 as i32;
-                        (0x9000i32 + (signed_index * 16)) as u16
-                    };
-
-                    let tile_line = (win_y % 8) as u16;
-                    let line_addr = tile_data_addr + (tile_line * 2);
-                    let low_byte = mmu.read_byte_ppu(line_addr);
-                    let high_byte = mmu.read_byte_ppu(line_addr + 1);
-
-                    let pixel_x = win_x % 8;
-                    let bit_index = 7 - pixel_x;
-                    let low_bit = (low_byte >> bit_index) & 0x01;
-                    let high_bit = (high_byte >> bit_index) & 0x01;
-                    bg_color_idx = (high_bit << 1) | low_bit;
-
-                    let shift = bg_color_idx * 2;
-                    final_color = (bgp >> shift) & 0x03;
-                    used_window = true;
+            if is_cgb || bg_enabled {
+                let (map_base, px_x, px_y, is_win) = if render_window && (x as i16 >= wx as i16 - 7)
+                {
+                    (
+                        win_map_base,
+                        (x as i16 - (wx as i16 - 7)) as u8,
+                        window_line,
+                        true,
+                    )
                 } else {
-                    // 背景像素
-                    let bg_x = x.wrapping_add(scx);
-                    let bg_y = ly.wrapping_add(scy);
+                    (
+                        bg_map_base,
+                        x.wrapping_add(scx),
+                        ly.wrapping_add(scy),
+                        false,
+                    )
+                };
 
-                    let tile_x = (bg_x / 8) as u16;
-                    let tile_y = (bg_y / 8) as u16;
-                    let tile_addr = bg_map_base + (tile_y * 32) + tile_x;
-                    let tile_index = mmu.read_byte_ppu(tile_addr);
+                let (color_idx, palette_num, priority) =
+                    Self::sample_bg_tile_pixel(mmu, map_base, tile_data_8000, px_x, px_y, is_cgb);
+                bg_color_idx = color_idx;
+                bg_priority = priority;
+                used_window = is_win;
 
-                    let tile_data_addr = if tile_data_8000 {
-                        0x8000u16 + (tile_index as u16 * 16)
-                    } else {
-                        let signed_index = tile_index as i8 as i32;
-                        (0x9000i32 + (signed_index * 16)) as u16
-                    };
-
-                    let tile_line = (bg_y % 8) as u16;
-                    let line_addr = tile_data_addr + (tile_line * 2);
-                    let low_byte = mmu.read_byte_ppu(line_addr);
-                    let high_byte = mmu.read_byte_ppu(line_addr + 1);
-
-                    let pixel_x = bg_x % 8;
-                    let bit_index = 7 - pixel_x;
-                    let low_bit = (low_byte >> bit_index) & 0x01;
-                    let high_bit = (high_byte >> bit_index) & 0x01;
-                    bg_color_idx = (high_bit << 1) | low_bit;
-
-                    let shift = bg_color_idx * 2;
-                    final_color = (bgp >> shift) & 0x03;
-                }
+                final_rgba = if is_cgb {
+                    Self::cram_rgba(&self.bg_cram, palette_num, color_idx)
+                } else {
+                    let shift = color_idx * 2;
+                    DMG_PALETTE_RGBA[((bgp >> shift) & 0x03) as usize]
+                };
             }
 
             if used_window {
@@ -549,11 +725,16 @@ impl Ppu {
                         sprite.tile_index
                     };
 
-                    // 獲取圖塊資料（精靈總是使用 0x8000 定址）
+                    // 獲取圖塊資料（精靈總是使用 0x8000 定址；CGB 可指定 VRAM bank 1）
+                    let tile_bank = if is_cgb {
+                        (sprite.attributes >> 3) & 0x01
+                    } else {
+                        0
+                    };
                     let tile_line = (rel_y % 8) as u16;
                     let tile_addr = 0x8000u16 + (tile_index as u16 * 16) + (tile_line * 2);
-                    let low_byte = mmu.read_byte_ppu(tile_addr);
-                    let high_byte = mmu.read_byte_ppu(tile_addr + 1);
+                    let low_byte = mmu.read_vram_bank(tile_bank, tile_addr);
+                    let high_byte = mmu.read_vram_bank(tile_bank, tile_addr + 1);
 
                     // 提取像素顏色 - 處理水平翻轉
                     let bit_index = if (sprite.attributes & 0x20) != 0 {
@@ -570,8 +751,23 @@ impl Ppu {
                         continue;
                     }
 
-                    // 檢查優先級：BehindBg 且背景非透明時，背景優先
-                    if (sprite.attributes & 0x80) != 0 && bg_color_idx != 0 {
+                    let sprite_behind_bg = (sprite.attributes & 0x80) != 0;
+                    if is_cgb {
+                        let bg_wins = bg_color_idx != 0
+                            && (lcdc & 0x01) != 0
+                            && (bg_priority || sprite_behind_bg);
+                        if !bg_wins {
+                            final_rgba = Self::cram_rgba(
+                                &self.obj_cram,
+                                sprite.attributes & 0x07,
+                                sprite_color_idx,
+                            );
+                        }
+                        break;
+                    }
+
+                    // DMG 優先級：BehindBg 且背景非透明時，背景優先
+                    if sprite_behind_bg && bg_color_idx != 0 {
                         break;
                     }
 
@@ -582,16 +778,166 @@ impl Ppu {
                         obp0
                     };
                     let shift = sprite_color_idx * 2;
-                    final_color = (palette >> shift) & 0x03;
+                    let shade = (palette >> shift) & 0x03;
+                    final_rgba = DMG_PALETTE_RGBA[shade as usize];
                     break;
                 }
             }
 
-            self.framebuffer[base_offset + x as usize] = final_color;
+            let pixel_offset = (base_offset + x as usize) * 4;
+            self.framebuffer[pixel_offset..pixel_offset + 4].copy_from_slice(&final_rgba);
         }
 
         if window_used_this_line {
             self.window_line_counter += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DMG_PALETTE_RGBA, FRAMEBUFFER_RGBA_LEN, Ppu};
+    use crate::gameboy::ConsoleMode;
+    use crate::mmu::Mmu;
+
+    #[test]
+    fn new_ppu_initializes_rgba_buffers_with_lightest_dmg_shade() {
+        let ppu = Ppu::new();
+        let present = ppu.get_present_framebuffer();
+
+        assert_eq!(present.len(), FRAMEBUFFER_RGBA_LEN);
+        assert!(
+            present
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&px| px == DMG_PALETTE_RGBA[0])
+        );
+    }
+
+    #[test]
+    fn disabling_lcd_clears_framebuffer_to_lightest_dmg_rgba() {
+        let mut ppu = Ppu::new();
+        let mut if_reg = 0;
+        ppu.framebuffer.fill(0);
+
+        ppu.write_register(0xFF40, 0x00, &mut if_reg);
+
+        assert!(
+            ppu.framebuffer
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&px| px == DMG_PALETTE_RGBA[0])
+        );
+    }
+
+    #[test]
+    fn render_scanline_maps_dmg_palette_shades_to_rgba8888() {
+        let mut ppu = Ppu::new();
+        let mut mmu = Mmu::new();
+        // BGP = 0xE4 (index 0->0, 1->1, 2->2, 3->3)
+        ppu.bgp = 0xE4;
+        ppu.ly = 0;
+        // Tile 0 row 0: pixels 0..7 -> indices [3, 2, 1, 0, 0, 0, 0, 0]
+        // bit0 (low)  = 0b1010_0000 = 0xA0
+        // bit1 (high) = 0b1100_0000 = 0xC0
+        mmu.write_byte(0x8000, 0xA0);
+        mmu.write_byte(0x8001, 0xC0);
+
+        ppu.render_scanline(&mmu);
+
+        assert_eq!(&ppu.framebuffer[0..4], &DMG_PALETTE_RGBA[3]);
+        assert_eq!(&ppu.framebuffer[4..8], &DMG_PALETTE_RGBA[2]);
+        assert_eq!(&ppu.framebuffer[8..12], &DMG_PALETTE_RGBA[1]);
+        assert_eq!(&ppu.framebuffer[12..16], &DMG_PALETTE_RGBA[0]);
+    }
+
+    #[test]
+    fn cgb_bg_palette_ram_auto_increments_and_renders_rgb555_with_vram_bank1_attrs() {
+        let mut ppu = Ppu::new();
+        let mut mmu = Mmu::new();
+        let mut if_reg = 0;
+        let mode = ConsoleMode::Cgb { dmg_compat: false };
+        ppu.set_console_mode(mode);
+        mmu.set_console_mode(mode);
+
+        // 設定 BG Palette 2 Color 3 為純藍 RGB555 (0x7C00 -> lo=0x00, hi=0x7C)
+        ppu.write_register(0xFF68, 0x80 | (2 * 8 + 3 * 2), &mut if_reg);
+        ppu.write_register(0xFF69, 0x00, &mut if_reg);
+        ppu.write_register(0xFF69, 0x7C, &mut if_reg);
+        assert_eq!(ppu.read_register(0xFF68), 0x80 | 0x40 | (2 * 8 + 3 * 2 + 2));
+
+        // VRAM bank 1 Tilemap (0x9800): palette=2, tile_bank=1, x_flip=1 (0x02 | 0x08 | 0x20 = 0x2A)
+        mmu.write_byte(0xFF4F, 0x01);
+        mmu.write_byte(0x9800, 0x2A);
+        // VRAM bank 1 Tile 0 row 0 最右像素 (x_flip 後變成 x=0) 設為 color index 3
+        mmu.write_byte(0x8000, 0x01);
+        mmu.write_byte(0x8001, 0x01);
+
+        ppu.ly = 0;
+        ppu.lcdc = 0x90; // LCDC.0 = 0 在 CGB 模式下仍應正常繪製背景
+        ppu.render_scanline(&mmu);
+
+        assert_eq!(&ppu.framebuffer[0..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn cgb_sprite_priority_uses_oam_order_and_master_priority() {
+        let mut ppu = Ppu::new();
+        let mut mmu = Mmu::new();
+        let mut if_reg = 0;
+        let mode = ConsoleMode::Cgb { dmg_compat: false };
+        ppu.set_console_mode(mode);
+        mmu.set_console_mode(mode);
+
+        // OBJ Palette 0 Color 1 = 純紅 (0x001F), OBJ Palette 1 Color 1 = 純綠 (0x03E0)
+        ppu.write_register(0xFF6A, 0x82, &mut if_reg);
+        ppu.write_register(0xFF6B, 0x1F, &mut if_reg);
+        ppu.write_register(0xFF6B, 0x00, &mut if_reg);
+        ppu.write_register(0xFF6A, 0x8A, &mut if_reg);
+        ppu.write_register(0xFF6B, 0xE0, &mut if_reg);
+        ppu.write_register(0xFF6B, 0x03, &mut if_reg);
+
+        // BG Palette 0 Color 1 = 純藍 (0x7C00)
+        ppu.write_register(0xFF68, 0x82, &mut if_reg);
+        ppu.write_register(0xFF69, 0x00, &mut if_reg);
+        ppu.write_register(0xFF69, 0x7C, &mut if_reg);
+
+        // BG tile 0 pixel 0 = color 1
+        mmu.write_byte(0x8000, 0x80);
+        // Sprite tile 1 pixel 0 = color 1
+        mmu.write_byte(0x8010, 0x80);
+
+        // OAM #0 在 X=10 (x_pos=18, 較大) 用 Palette 0；OAM #1 在 X=8 (x_pos=16, 較小) 用 Palette 1
+        // CGB 應由 OAM #0 贏過 OAM #1（不看 X 座標）
+        mmu.write_byte(0xFE00, 16);
+        mmu.write_byte(0xFE01, 18);
+        mmu.write_byte(0xFE02, 1);
+        mmu.write_byte(0xFE03, 0x00);
+
+        mmu.write_byte(0xFE04, 16);
+        mmu.write_byte(0xFE05, 16);
+        mmu.write_byte(0xFE06, 1);
+        mmu.write_byte(0xFE07, 0x01);
+
+        ppu.oam_sprites = vec![
+            (0, super::Sprite::new(16, 18, 1, 0x00)),
+            (1, super::Sprite::new(16, 16, 1, 0x01)),
+        ];
+        ppu.sort_sprites();
+        assert_eq!(ppu.oam_sprites[0].0, 0);
+
+        // 測試 LCDC.0 = 0 (Master Priority off) 時，即使 OAM #0 BehindBg=1 仍壓在 BG 上
+        ppu.oam_sprites = vec![(0, super::Sprite::new(16, 8, 1, 0x80))];
+        ppu.ly = 0;
+        ppu.lcdc = 0x92; // LCD on, BG 8000, OBJ on, LCDC.0 = 0
+        ppu.render_scanline(&mmu);
+        assert_eq!(&ppu.framebuffer[0..4], &[255, 0, 0, 255]);
+
+        // 開啟 LCDC.0 = 1 後，BehindBg=1 且 BG 非透明時 BG 勝出（藍色）
+        ppu.lcdc = 0x93;
+        ppu.render_scanline(&mmu);
+        assert_eq!(&ppu.framebuffer[0..4], &[0, 0, 255, 255]);
     }
 }

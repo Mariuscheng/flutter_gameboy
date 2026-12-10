@@ -319,6 +319,10 @@ impl Apu {
     pub fn drain_samples(&mut self) -> Vec<f32> {
         self.audio_buffer.drain(..).collect()
     }
+
+    pub fn set_dmg_wave_quirks(&mut self, enabled: bool) {
+        self.wave.dmg_quirks = enabled;
+    }
 }
 
 // 幀序列器 - 512Hz 時鐘
@@ -696,6 +700,7 @@ struct WaveChannel {
     // 用於追蹤 Wave RAM 讀取時機
     just_accessed_wave_ram: bool,
     last_wave_ram_byte: u8,
+    dmg_quirks: bool,
 
     nr30: u8,
     nr32: u8,
@@ -716,6 +721,7 @@ impl WaveChannel {
             sample_buffer: 0,
             just_accessed_wave_ram: false,
             last_wave_ram_byte: 0,
+            dmg_quirks: true,
             nr30: 0,
             nr32: 0,
         }
@@ -809,7 +815,7 @@ impl WaveChannel {
         //   - 讀取位置 >= 4：把對齊的 4-byte 區塊複製到 wave_ram[0..4]
         // APU 內部時脈是 2MHz，讀取窗口只有 1 個內部時脈，換算成 T-cycle
         // 就是「下一次讀取剛好落在 2 個 T-cycle 之後」。
-        if self.enabled && self.next_read_cycle == Some(cycle + 2) {
+        if self.dmg_quirks && self.enabled && self.next_read_cycle == Some(cycle + 2) {
             let byte_index = (((self.position + 1) & 0x1F) >> 1) as usize;
             if byte_index < 4 {
                 self.wave_ram[0] = self.wave_ram[byte_index];
@@ -882,6 +888,9 @@ impl WaveChannel {
 
     fn read_wave_ram(&self, offset: u16) -> u8 {
         if self.enabled {
+            if !self.dmg_quirks {
+                return self.wave_ram[(self.position / 2) as usize];
+            }
             // DMG: 當通道啟用時，只有在 APU 剛存取 Wave RAM 的短暫窗口內
             // 才能讀到正確的值，否則返回 0xFF
             if self.just_accessed_wave_ram {
@@ -896,6 +905,10 @@ impl WaveChannel {
 
     fn write_wave_ram(&mut self, offset: u16, value: u8) {
         if self.enabled {
+            if !self.dmg_quirks {
+                self.wave_ram[(self.position / 2) as usize] = value;
+                return;
+            }
             // DMG: 當通道啟用時，只有在 APU 剛存取 Wave RAM 的短暫窗口內
             // 才能寫入，寫入的位置是當前 position 對應的字節
             if self.just_accessed_wave_ram {
@@ -1230,5 +1243,25 @@ mod tests {
         apu.write_register(0xFF1E, 0x87); // 觸發
 
         assert_eq!(apu.wave.sample_buffer, 0x0A);
+    }
+
+    #[test]
+    fn cgb_wave_retrigger_does_not_corrupt_and_allows_direct_wave_ram_access() {
+        let mut apu = apu_with_wave_pattern();
+        apu.set_dmg_wave_quirks(false);
+        apu.wave.enabled = true;
+        apu.wave.position = 8;
+        apu.cycle_count = 1000;
+        apu.wave.next_read_cycle = Some(1002);
+
+        apu.write_register(0xFF1E, 0x87);
+        assert_eq!(&apu.wave.wave_ram[0..4], &[0x00, 0x11, 0x22, 0x33]);
+
+        apu.wave.position = 6; // byte 3 -> 0x33
+        apu.wave.just_accessed_wave_ram = false;
+        assert_eq!(apu.read_register(0xFF30), 0x33);
+
+        apu.write_register(0xFF30, 0xAB);
+        assert_eq!(apu.wave.wave_ram[3], 0xAB);
     }
 }

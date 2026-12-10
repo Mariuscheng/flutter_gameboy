@@ -7,7 +7,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
+import 'src/desktop_input.dart';
 import 'src/input_mask.dart';
+import 'src/net_link_ui.dart';
 import 'src/rust/api.dart';
 import 'src/rust/frb_generated.dart';
 
@@ -72,6 +74,46 @@ class _GameBoyHomePageState extends State<GameBoyHomePage>
   bool _inputDirty = true;
   int _emulatorSession = 0;
   String? _status;
+  GamepadStatus _gamepadStatus = const GamepadStatus(
+    kind: GamepadStatusKind.disconnected,
+    pressedMask: 0,
+  );
+  DesktopInputPreference _desktopInputPreference = DesktopInputPreference.auto;
+  Timer? _gamepadPollTimer;
+  bool _gamepadSettingsOpen = false;
+  NetLinkStatus _netLinkStatus = const NetLinkStatus(
+    kind: NetLinkStatusKind.disconnected,
+    rttMs: 0,
+  );
+  int _netLinkPollTick = 0;
+
+  bool get _isDesktopPlatform {
+    if (kIsWeb) {
+      return false;
+    }
+
+    return switch (defaultTargetPlatform) {
+      TargetPlatform.windows ||
+      TargetPlatform.linux ||
+      TargetPlatform.macOS => true,
+      _ => false,
+    };
+  }
+
+  ActiveDesktopInputSource get _activeDesktopInputSource =>
+      resolveActiveDesktopInputSource(
+        preference: _desktopInputPreference,
+        gamepadKind: _gamepadStatus.kind,
+      );
+
+  bool get _isDesktopKeyboardInputEnabled =>
+      !_isDesktopPlatform ||
+      _activeDesktopInputSource == ActiveDesktopInputSource.keyboard;
+
+  bool get _isDesktopGamepadInputEnabled =>
+      _isDesktopPlatform &&
+      !_gamepadSettingsOpen &&
+      _activeDesktopInputSource == ActiveDesktopInputSource.gamepad;
 
   bool get _shouldReadRomBytes {
     if (kIsWeb) {
@@ -108,13 +150,234 @@ class _GameBoyHomePageState extends State<GameBoyHomePage>
   }
 
   @override
+  void initState() {
+    super.initState();
+    if (_isDesktopPlatform) {
+      unawaited(_initDesktopGamepadPolling());
+    }
+  }
+
+  @override
   void dispose() {
+    unawaited(_emulator?.stopNetLink());
+    _gamepadPollTimer?.cancel();
     _ticker?.dispose();
     _focusNode.dispose();
     _scrollController.dispose();
     _frameImageNotifier.value?.dispose();
     _frameImageNotifier.dispose();
     super.dispose();
+  }
+
+  Future<void> _initDesktopGamepadPolling() async {
+    final initialized = await _pollDesktopGamepadStatusOnce();
+    if (!mounted || !initialized) {
+      return;
+    }
+
+    _gamepadPollTimer?.cancel();
+    _gamepadPollTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      if (_emulator == null && !_gamepadSettingsOpen) {
+        unawaited(_pollDesktopGamepadStatusOnce());
+      }
+    });
+  }
+
+  Future<bool> _pollDesktopGamepadStatusOnce({bool forceRescan = false}) async {
+    try {
+      if (forceRescan) {
+        await detectConnectedGamepads();
+      }
+      final status = await pollDesktopGamepadStatus();
+      if (!mounted) {
+        return false;
+      }
+      _applyDesktopGamepadStatus(status);
+      return true;
+    } on Object {
+      return false;
+    }
+  }
+
+  void _applyDesktopGamepadStatus(GamepadStatus nextStatus) {
+    final previousKind = _gamepadStatus.kind;
+    final previousName = _gamepadStatus.deviceName;
+    final previousGamepadEnabled = _isDesktopGamepadInputEnabled;
+    final statusChanged =
+        nextStatus.kind != previousKind ||
+        nextStatus.deviceName != previousName;
+
+    _gamepadStatus = nextStatus;
+
+    final nextKeyboardEnabled = _isDesktopKeyboardInputEnabled;
+    if (!nextKeyboardEnabled && _keyboardButtons.isNotEmpty) {
+      _keyboardButtons.clear();
+      _syncButtons();
+    }
+
+    final nextGamepadEnabled = _isDesktopGamepadInputEnabled;
+    if (nextGamepadEnabled != previousGamepadEnabled) {
+      unawaited(_emulator?.setGamepadEnabled(enabled: nextGamepadEnabled));
+    }
+
+    if (statusChanged && mounted) {
+      setState(() {});
+    }
+  }
+
+  void _toggleDesktopInputPreference() {
+    final previousGamepadEnabled = _isDesktopGamepadInputEnabled;
+    setState(() {
+      _desktopInputPreference =
+          _desktopInputPreference == DesktopInputPreference.auto
+          ? DesktopInputPreference.forceKeyboard
+          : DesktopInputPreference.auto;
+    });
+
+    if (!_isDesktopKeyboardInputEnabled && _keyboardButtons.isNotEmpty) {
+      _keyboardButtons.clear();
+      _syncButtons();
+    }
+
+    final nextGamepadEnabled = _isDesktopGamepadInputEnabled;
+    if (nextGamepadEnabled != previousGamepadEnabled) {
+      unawaited(_emulator?.setGamepadEnabled(enabled: nextGamepadEnabled));
+    }
+    _requestInputFocus();
+  }
+
+  Future<void> _openGamepadSettings() async {
+    _gamepadSettingsOpen = true;
+    await _emulator?.setGamepadEnabled(enabled: false);
+    if (!mounted) {
+      _gamepadSettingsOpen = false;
+      return;
+    }
+
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (context) => const GamepadSettingsDialog(),
+      );
+    } finally {
+      _gamepadSettingsOpen = false;
+      await _emulator?.setGamepadEnabled(
+        enabled: _isDesktopGamepadInputEnabled,
+      );
+      if (mounted) {
+        await _pollDesktopGamepadStatusOnce();
+        _requestInputFocus();
+      }
+    }
+  }
+
+  Future<void> _refreshNetLinkStatus({GameBoyEmulator? target}) async {
+    final emulator = target ?? _emulator;
+    if (emulator == null || !mounted) {
+      return;
+    }
+    try {
+      final status = await emulator.netLinkStatus();
+      if (!mounted || status == _netLinkStatus) {
+        return;
+      }
+      setState(() => _netLinkStatus = status);
+    } on Object {
+      // 忽略生命週期切換時的狀態查詢錯誤
+    }
+  }
+
+  Future<void> _startNetHost() async {
+    final emulator = _emulator;
+    if (emulator == null) {
+      return;
+    }
+    final config = await showNetHostDialog(context);
+    if (!mounted || config == null) {
+      _requestInputFocus();
+      return;
+    }
+
+    try {
+      await emulator.startNetHost(
+        bindAddr: config.bindAddr,
+        roomCode: config.roomCode,
+        strictRomMatch: config.strictRomMatch,
+      );
+      await _refreshNetLinkStatus(target: emulator);
+    } on Object catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _netLinkStatus = NetLinkStatus(
+          kind: NetLinkStatusKind.failed,
+          rttMs: 0,
+          errorMessage: '$error',
+        );
+      });
+    }
+    _requestInputFocus();
+  }
+
+  Future<void> _startNetJoin() async {
+    final emulator = _emulator;
+    if (emulator == null) {
+      return;
+    }
+    final config = await showNetJoinDialog(context);
+    if (!mounted || config == null) {
+      _requestInputFocus();
+      return;
+    }
+
+    try {
+      await emulator.startNetJoin(
+        targetAddr: config.targetAddr,
+        roomCode: config.roomCode,
+      );
+      await _refreshNetLinkStatus(target: emulator);
+    } on Object catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _netLinkStatus = NetLinkStatus(
+          kind: NetLinkStatusKind.failed,
+          rttMs: 0,
+          errorMessage: '$error',
+        );
+      });
+    }
+    _requestInputFocus();
+  }
+
+  Future<void> _respondNetPeerConfirmation(bool accept) async {
+    final emulator = _emulator;
+    if (emulator == null) {
+      return;
+    }
+    await emulator.respondNetPeerConfirmation(accept: accept);
+    await _refreshNetLinkStatus(target: emulator);
+    _requestInputFocus();
+  }
+
+  Future<void> _stopNetLink() async {
+    final emulator = _emulator;
+    if (emulator == null) {
+      return;
+    }
+    await emulator.stopNetLink();
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _netLinkStatus = const NetLinkStatus(
+        kind: NetLinkStatusKind.disconnected,
+        rttMs: 0,
+      );
+    });
+    _requestInputFocus();
   }
 
   void _requestInputFocus() {
@@ -138,13 +401,16 @@ class _GameBoyHomePageState extends State<GameBoyHomePage>
     });
 
     try {
-      final result = await FilePicker.platform.pickFiles(
-        withData: _shouldReadRomBytes,
+      final selectedFile = await FilePicker.pickFile(
         type: FileType.custom,
         allowedExtensions: const ['gb', 'gbc'],
       );
 
-      if (result == null || result.files.isEmpty) {
+      if (!mounted || session != _emulatorSession) {
+        return;
+      }
+
+      if (selectedFile == null) {
         setState(() {
           _loadingRom = false;
           _status = '未選擇 ROM。';
@@ -153,12 +419,13 @@ class _GameBoyHomePageState extends State<GameBoyHomePage>
         return;
       }
 
-      final selectedFile = result.files.single;
-      final bytes = selectedFile.bytes;
-      final path = selectedFile.path;
-
+      final Future<GameBoyEmulator> Function() loadEmulator;
       if (_shouldReadRomBytes) {
-        if (bytes == null || bytes.isEmpty) {
+        final bytes = await selectedFile.readAsBytes();
+        if (!mounted || session != _emulatorSession) {
+          return;
+        }
+        if (bytes.isEmpty) {
           setState(() {
             _loadingRom = false;
             _status = 'ROM 內容為空，請重新選擇檔案。';
@@ -166,16 +433,27 @@ class _GameBoyHomePageState extends State<GameBoyHomePage>
           _requestInputFocus();
           return;
         }
-      } else if (path == null || path.isEmpty) {
-        setState(() {
-          _loadingRom = false;
-          _status = '找不到 ROM 檔案路徑，請重新選擇檔案。';
-        });
-        _requestInputFocus();
-        return;
+        loadEmulator = () => GameBoyEmulator.newInstance(romBytes: bytes);
+      } else {
+        final path = selectedFile.path;
+        if (path == null || path.isEmpty) {
+          setState(() {
+            _loadingRom = false;
+            _status = '找不到 ROM 檔案路徑，請重新選擇檔案。';
+          });
+          _requestInputFocus();
+          return;
+        }
+        loadEmulator = () => GameBoyEmulator.newFromPath(path: path);
       }
 
+      unawaited(_emulator?.stopNetLink());
       _emulator = null;
+      _netLinkStatus = const NetLinkStatus(
+        kind: NetLinkStatusKind.disconnected,
+        rttMs: 0,
+      );
+      _netLinkPollTick = 0;
       _ticker?.dispose();
       _ticker = null;
       _frameImageNotifier.value?.dispose();
@@ -191,9 +469,9 @@ class _GameBoyHomePageState extends State<GameBoyHomePage>
       _lastSyncedMask = -1;
       _inputDirty = true;
 
-      final emulator = _shouldReadRomBytes
-          ? await GameBoyEmulator.newInstance(romBytes: bytes!)
-          : await GameBoyEmulator.newFromPath(path: path!);
+      final emulator = await loadEmulator();
+
+      await emulator.setGamepadEnabled(enabled: _isDesktopGamepadInputEnabled);
 
       if (!mounted || session != _emulatorSession) {
         return;
@@ -273,6 +551,25 @@ class _GameBoyHomePageState extends State<GameBoyHomePage>
         _pendingFrameMicros -= _emulatorFrameMicros;
         _pendingDisplayMicros += _emulatorFrameMicros;
         framesStepped += 1;
+      }
+
+      if (_isDesktopPlatform) {
+        final gamepadStatus = await emulator.gamepadState();
+        if (!mounted || session != _emulatorSession) {
+          return;
+        }
+        _applyDesktopGamepadStatus(gamepadStatus);
+      }
+
+      if (!kIsWeb) {
+        _netLinkPollTick += 1;
+        if (_netLinkPollTick >= 10) {
+          _netLinkPollTick = 0;
+          await _refreshNetLinkStatus(target: emulator);
+          if (!mounted || session != _emulatorSession) {
+            return;
+          }
+        }
       }
 
       if (framesStepped == 0) {
@@ -419,6 +716,14 @@ class _GameBoyHomePageState extends State<GameBoyHomePage>
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (!_isDesktopKeyboardInputEnabled) {
+      if (_keyboardButtons.isNotEmpty) {
+        _keyboardButtons.clear();
+        _syncButtons();
+      }
+      return KeyEventResult.ignored;
+    }
+
     final button = _buttonForKey(event.logicalKey);
     if (button == null) {
       return KeyEventResult.ignored;
@@ -524,7 +829,7 @@ class _GameBoyHomePageState extends State<GameBoyHomePage>
                                         return image == null
                                             ? const Center(
                                                 child: Text(
-                                                  '請先載入 .gb ROM',
+                                                  '請先載入 .gb / .gbc ROM',
                                                   style: TextStyle(
                                                     color: Color(0xFF1F2A1A),
                                                     fontWeight: FontWeight.w700,
@@ -545,6 +850,33 @@ class _GameBoyHomePageState extends State<GameBoyHomePage>
                             ),
                           ),
                           const SizedBox(height: 16),
+                          if (_isDesktopPlatform) ...[
+                            DesktopInputBar(
+                              gamepadStatus: _gamepadStatus,
+                              preference: _desktopInputPreference,
+                              activeSource: _activeDesktopInputSource,
+                              onTogglePreference: _toggleDesktopInputPreference,
+                              onOpenSettings: () =>
+                                  unawaited(_openGamepadSettings()),
+                              onRefreshDevices: () => unawaited(
+                                _pollDesktopGamepadStatusOnce(
+                                  forceRescan: true,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                          ],
+                          NetLinkBar(
+                            isWeb: kIsWeb,
+                            hasRom: _emulator != null,
+                            status: _netLinkStatus,
+                            onStartHost: () => unawaited(_startNetHost()),
+                            onStartJoin: () => unawaited(_startNetJoin()),
+                            onConfirmPeer: (accept) =>
+                                unawaited(_respondNetPeerConfirmation(accept)),
+                            onStopLink: () => unawaited(_stopNetLink()),
+                          ),
+                          const SizedBox(height: 12),
                           if (_status != null)
                             Text(_status!, textAlign: TextAlign.center),
                           const SizedBox(height: 24),

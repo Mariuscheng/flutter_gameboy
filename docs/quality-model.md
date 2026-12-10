@@ -253,7 +253,7 @@ cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 | Dart integration | `integration_test/simple_test.dart` | 實機／模擬器上的首頁 | `flutter test integration_test`（需裝置） |
 | Rust unit | `rust/src/*.rs` 的 `#[cfg(test)]` | Joypad 中斷、FF00 row、Serial、APU wave RAM、CPU opcode 載入、音訊重取樣 | `cargo test` |
 
-目前數字：`flutter test` 3 passed、`cargo test` 23 passed。
+目前數字：`flutter test` 6 passed、`cargo test` 56 passed（另有 `rom_runner` 的 `dmg-acid2` / `cgb-acid2` 像素比對）。
 
 ### 效能基準
 
@@ -271,22 +271,20 @@ cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 | --- | --- | --- |
 | P0 | 每個 bug fix 先補一個 failing test | 沒有測試的回歸會再發生 |
 | P0 | 本機 pre-push 跑 `flutter test` + `cargo test` | test/ 不上傳，CI 跑不到 Dart 測試 |
-| P1 | PPU golden test：固定 ROM／固定輸入，比對 framebuffer hash | 模擬器最常見的回歸在畫面 |
+| P1 | 更多 PPU golden test：擴大固定 ROM／輸入比對（目前已內建 `dmg-acid2` / `cgb-acid2`） | 模擬器最常見的回歸在畫面 |
 | P1 | `cargo bench`（criterion）量 `step_frame` / PPU | 建立效能 baseline 才能談退化 |
 | P2 | `proptest` / `cargo fuzz` 打 MMU、CPU、ROM header | 模擬器輸入空間大，適合 property-based |
 | P2 | ROM conformance（Blargg、mooneye 等可合法散布的 test ROM） | 比單元測試更接近真實硬體行為 |
 
 ### 這個專案的關鍵取捨
 
-依專案規則，`test/`、`integration_test/`、`test_driver/` 不上傳，所以 **GitHub Actions 跑不到 Dart 測試**。這代表第 4 層目前是「本機閘門」，不是 CI 閘門。Rust 的 `#[cfg(test)]` 測試在 `rust/src/` 內，會跟著原始碼上傳，所以 `cargo test` 有機會進 CI。
+依專案規則，`test/`、`integration_test/`、`test_driver/` 不上傳，所以 **GitHub Actions 跑不到 Dart 測試**。這代表 Dart 測試目前是「本機閘門」，不是 CI 閘門。Rust 的 `#[cfg(test)]` 測試在 `rust/src/` 內，會跟著原始碼上傳。
 
-有三個選項：
+目前的架構與取捨如下：
 
-1. **維持現狀**：測試留在本機，靠 pre-push 與 agent 自律；CI 只守第 2–3 層。
-2. **把 Rust 測試加進 CI**：`#[cfg(test)]` 測試本來就在 `rust/src/`，可直接加 `cargo test`（需處理 Linux 的 ALSA 依賴）。
-3. **區域網路／self-hosted runner**：把 `test/` 放在 runner 上，不進 repo；維運成本最高。
-
-目前文件採第 1 種，並把第 2 種列為下一步。
+1. **維持本機 Dart 測試**：`flutter test` 留在本機，靠 pre-push 與開發者自律把關。
+2. **Rust 測試已納入 CI（目前做法）**：`.github/workflows/code-quality.yml` 的 `rust clippy / test` job 已於 Linux 安裝 `libasound2-dev`、`libudev-dev`、`pkg-config` 後執行 `cargo clippy` 與 `cargo test`。
+3. **區域網路／self-hosted runner**：把 `test/` 放在 runner 上，不進 repo；維運成本最高，目前未採用。
 
 ### 行為驗證的定義
 
@@ -305,13 +303,18 @@ cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 
 ### 目前已有的 CI
 
-[`code-quality.yml`](../.github/workflows/code-quality.yml) 在 push `main`、PR、手動觸發時執行：
+[`code-quality.yml`](../.github/workflows/code-quality.yml) 在 push `main`、PR、手動觸發時平行執行兩個 job：
 
-1. `flutter pub get`
-2. `dart format --output=none --set-exit-if-changed lib`
-3. `flutter analyze --fatal-infos --fatal-warnings`
+1. **`analyze / format`（Flutter）**：
+   - `flutter pub get`
+   - `dart format --output=none --set-exit-if-changed lib`
+   - `flutter analyze --fatal-infos --fatal-warnings`
+2. **`rust clippy / test`（Rust）**：
+   - 安裝 `libasound2-dev`、`libudev-dev`、`pkg-config`（Linux 上 `cpal` 與 `gilrs` 編譯所需）
+   - `cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings`
+   - `cargo test --manifest-path rust/Cargo.toml`
 
-Workflow 使用 `permissions: contents: read`、20 分鐘 timeout，沒有 `continue-on-error`，也不會用 `|| true` 吞失敗。
+Workflow 使用 `permissions: contents: read`、20 分鐘 timeout 與 `concurrency` 自動取消舊 run，沒有 `continue-on-error`，也不會用 `|| true` 吞失敗。
 
 ### 讓它成為「硬閘」：GitHub 設定清單
 
@@ -319,7 +322,7 @@ Workflow 使用 `permissions: contents: read`、20 分鐘 timeout，沒有 `cont
 
 - [ ] 在 **Settings → Rules → Rulesets**（或 Branches → Branch protection rules）保護 `main`。
 - [ ] 開啟 **Require a pull request before merging**。
-- [ ] 開啟 **Require status checks to pass**，選擇 `analyze / format`（workflow：`Code quality`）。
+- [ ] 開啟 **Require status checks to pass**，選擇 `analyze / format` 與 `rust clippy / test`（workflow：`Code quality`）。
 - [ ] 開啟 **Require branches to be up to date before merging**，避免「用舊 base 跑綠」。
 - [ ] 開啟 **Block force pushes** 與 **Restrict deletions**。
 - [ ] 不要給 agent 帳號 **bypass** 權限；必要時連 admin 也不允許繞過。
@@ -350,8 +353,7 @@ Workflow 使用 `permissions: contents: read`、20 分鐘 timeout，沒有 `cont
 | 缺口 | 影響 | 下一步 |
 | --- | --- | --- |
 | Branch protection 未寫進 repo | CI 綠仍可能被 merge | 依上方清單設定 |
-| Flutter 測試不在 CI | 第 4 層在 CI 完全失效 | 見第 4 層的三個選項 |
-| Rust 檢查不在 CI | `cargo test` / clippy 只在本機 | 加 Rust job（需 ALSA 依賴） |
+| Flutter 測試不在 CI | Dart 測試仍靠本機執行（`cargo test` 已納入 CI） | 見第 4 層的三個選項 |
 | 沒有 required review | agent 可自己 approve 自己 | CODEOWNERS + require approvals |
 | Actions 用 tag 而非 SHA | supply chain 風險 | pin SHA（可選） |
 
@@ -388,11 +390,11 @@ Workflow 使用 `permissions: contents: read`、20 分鐘 timeout，沒有 `cont
 
 | 層 | 現在 | 下一個動作 |
 | --- | --- | --- |
-| 1 | enum / opaque handle 已用；ROM 來源與 emulator 狀態仍有非法組合 | 重構 `RomSource`、`EmulatorState`；`banking_mode` 改 enum |
+| 1 | `BankingMode` / `CartridgeMapper` / `ConsoleMode` / `SpeedMode` 等已用 enum；Dart ROM 來源與 emulator 狀態仍有獨立欄位組合 | 重構 `RomSource`、`EmulatorState` |
 | 2 | null safety 與 borrow checker 已開；4 個 `!`、6 個手寫 unsafe | 消除 4 個 `!`；補 `// SAFETY:` |
-| 3 | Dart 0 issues；Rust clippy (`-D warnings`) 0 warnings；`dbg!` / `todo!` 已 deny | 加 `cargo deny` / audit；評估將 clippy 與 `cargo fmt --check` 進 CI |
-| 4 | Dart 3 tests、Rust 25 tests、本機 `rom/` 45 個 Blargg ROM 0 fail + `dmg-acid2` 0 pixel 差異（詳見 [`測試策略.md`](測試策略.md)） | 加自動化 PPU golden、criterion bench、pre-push |
-| 5 | format + analyze CI | 設 branch protection；評估 Rust CI job |
+| 3 | Dart 0 issues；Rust clippy (`-D warnings`) 0 warnings（均已進 CI）；`dbg!` / `todo!` 已 deny | 加 `cargo deny` / audit；評估是否將 `cargo fmt --check` 進 CI |
+| 4 | Dart 6 tests、Rust 56 tests（已進 CI）、`rom_runner` 42 Blargg + `dmg-acid2` & `cgb-acid2` 0 pixel 差異（詳見 [`測試策略.md`](測試策略.md)） | 加 criterion bench、pre-push |
+| 5 | Flutter (`analyze / format`) + Rust (`rust clippy / test`) CI | 設 branch protection（勾選上述兩個 check）與 CODEOWNERS |
 
 ## 維護這份文件
 

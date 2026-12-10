@@ -39,6 +39,12 @@ analyzer:
     - "**/*.g.dart"
     - "**/*.freezed.dart"
     - build/**
+    - android/**
+    - ios/**
+    - web/**
+    - windows/**
+    - macos/**
+    - linux/**
 
   errors:
     # AI 產生的程式碼最常見的殘留物：改了 A 忘了刪 B。

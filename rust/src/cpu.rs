@@ -104,7 +104,7 @@ pub struct CpuFlags {
 
 impl Cpu {
     pub fn new() -> Self {
-        Cpu {
+        let mut cpu = Cpu {
             pc: 0x0100, // Game Boy 程式起始位址
             sp: 0xFFFE, // 堆疊起始位址
             registers: Registers {
@@ -127,6 +127,51 @@ impl Cpu {
             instr_count: 0,
             branch_taken: false,
             halt_bug: false,
+        };
+        cpu.reset_for_mode(crate::gameboy::ConsoleMode::Dmg);
+        cpu
+    }
+
+    /// 依硬體模式套用開機後（post-boot）的暫存器與旗標初值。
+    pub fn reset_for_mode(&mut self, mode: crate::gameboy::ConsoleMode) {
+        self.pc = 0x0100;
+        self.sp = 0xFFFE;
+        self.state = CpuState::Running;
+        self.ime = InterruptMasterState::Disabled;
+        self.branch_taken = false;
+        self.halt_bug = false;
+
+        match mode {
+            crate::gameboy::ConsoleMode::Dmg => {
+                self.registers.a = 0x01;
+                self.registers.b = 0x00;
+                self.registers.c = 0x13;
+                self.registers.d = 0x00;
+                self.registers.e = 0xD8;
+                self.registers.h = 0x01;
+                self.registers.l = 0x4D;
+                self.set_f(0xB0);
+            }
+            crate::gameboy::ConsoleMode::Cgb { dmg_compat: false } => {
+                self.registers.a = 0x11;
+                self.registers.b = 0x00;
+                self.registers.c = 0x00;
+                self.registers.d = 0xFF;
+                self.registers.e = 0x56;
+                self.registers.h = 0x00;
+                self.registers.l = 0x0D;
+                self.set_f(0x80);
+            }
+            crate::gameboy::ConsoleMode::Cgb { dmg_compat: true } => {
+                self.registers.a = 0x11;
+                self.registers.b = 0x00;
+                self.registers.c = 0x00;
+                self.registers.d = 0x00;
+                self.registers.e = 0x08;
+                self.registers.h = 0x00;
+                self.registers.l = 0x7C;
+                self.set_f(0x80);
+            }
         }
     }
 

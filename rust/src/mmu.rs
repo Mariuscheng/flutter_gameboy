@@ -1,7 +1,11 @@
 // 記憶體管理單元 (MMU) - 負責 CPU 與記憶體/I/O 的通訊
 // 整合操作碼資料和記憶體映射
 
+use crate::gameboy::ConsoleMode;
 use crate::ppu::{LcdMode, Ppu};
+use crate::serial::{
+    DisconnectedSerial, FAST_SERIAL_TRANSFER_CYCLES, NORMAL_SERIAL_TRANSFER_CYCLES, SerialBackend,
+};
 
 pub trait IoHandler {
     fn read_io(&self, address: u16) -> u8;
@@ -9,17 +13,219 @@ pub trait IoHandler {
 }
 
 /// 功能啟用狀態
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnableState {
     Enabled,
     Disabled,
 }
 
+/// MBC1 分頁模式（0 = ROM banking，1 = RAM banking）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BankingMode {
+    #[default]
+    Rom,
+    Ram,
+}
+
+/// CGB CPU 時脈倍率（Normal = 4.194 MHz，Double = 8.388 MHz）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpeedMode {
+    #[default]
+    Normal,
+    Double,
+}
+
+/// 卡帶記憶體控制器（MBC）狀態模型，以列舉隔離各 Mapper 的專屬欄位。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CartridgeMapper {
+    #[default]
+    RomOnly,
+    Mbc1 {
+        rom_bank: u16,
+        ram_bank: u8,
+        ram_state: EnableState,
+        banking_mode: BankingMode,
+    },
+    Mbc2 {
+        rom_bank: u8,
+        ram_state: EnableState,
+    },
+    Mbc3 {
+        rom_bank: u8,
+        ram_bank: u8,
+        ram_state: EnableState,
+        rtc_register: Option<u8>,
+    },
+    Mbc5 {
+        rom_bank: u16,
+        ram_bank: u8,
+        ram_state: EnableState,
+    },
+}
+
+impl CartridgeMapper {
+    pub fn from_cartridge_type(cartridge_type: u8) -> Self {
+        match cartridge_type {
+            0x01..=0x03 => Self::Mbc1 {
+                rom_bank: 1,
+                ram_bank: 0,
+                ram_state: EnableState::Disabled,
+                banking_mode: BankingMode::Rom,
+            },
+            0x05..=0x06 => Self::Mbc2 {
+                rom_bank: 1,
+                ram_state: EnableState::Disabled,
+            },
+            0x0F..=0x13 => Self::Mbc3 {
+                rom_bank: 1,
+                ram_bank: 0,
+                ram_state: EnableState::Disabled,
+                rtc_register: None,
+            },
+            0x19..=0x1E => Self::Mbc5 {
+                rom_bank: 1,
+                ram_bank: 0,
+                ram_state: EnableState::Disabled,
+            },
+            _ => Self::RomOnly,
+        }
+    }
+
+    fn rom_bank(&self) -> usize {
+        match *self {
+            Self::RomOnly => 1,
+            Self::Mbc1 { rom_bank, .. } | Self::Mbc5 { rom_bank, .. } => rom_bank as usize,
+            Self::Mbc2 { rom_bank, .. } | Self::Mbc3 { rom_bank, .. } => rom_bank as usize,
+        }
+    }
+
+    fn ram_state(&self) -> EnableState {
+        match *self {
+            Self::RomOnly => EnableState::Disabled,
+            Self::Mbc1 { ram_state, .. }
+            | Self::Mbc2 { ram_state, .. }
+            | Self::Mbc3 { ram_state, .. }
+            | Self::Mbc5 { ram_state, .. } => ram_state,
+        }
+    }
+
+    fn effective_ram_bank(&self) -> Option<usize> {
+        match *self {
+            Self::RomOnly | Self::Mbc2 { .. } => None,
+            Self::Mbc1 {
+                ram_bank,
+                banking_mode,
+                ..
+            } => Some(if banking_mode == BankingMode::Rom {
+                0
+            } else {
+                ram_bank as usize
+            }),
+            Self::Mbc3 {
+                ram_bank,
+                rtc_register,
+                ..
+            } => {
+                if rtc_register.is_some() {
+                    None
+                } else {
+                    Some(ram_bank as usize)
+                }
+            }
+            Self::Mbc5 { ram_bank, .. } => Some(ram_bank as usize),
+        }
+    }
+
+    fn write_control(&mut self, address: u16, value: u8) {
+        let enable_from = |val: u8| {
+            if (val & 0x0F) == 0x0A {
+                EnableState::Enabled
+            } else {
+                EnableState::Disabled
+            }
+        };
+
+        match self {
+            Self::RomOnly => {}
+            Self::Mbc1 {
+                rom_bank,
+                ram_bank,
+                ram_state,
+                banking_mode,
+            } => match address {
+                0x0000..=0x1FFF => *ram_state = enable_from(value),
+                0x2000..=0x3FFF => {
+                    let low = u16::from(value & 0x1F).max(1);
+                    *rom_bank = (*rom_bank & 0x60) | low;
+                }
+                0x4000..=0x5FFF => match banking_mode {
+                    BankingMode::Rom => {
+                        *rom_bank = (*rom_bank & 0x1F) | (u16::from(value & 0x03) << 5);
+                    }
+                    BankingMode::Ram => *ram_bank = value & 0x03,
+                },
+                0x6000..=0x7FFF => {
+                    *banking_mode = if (value & 0x01) == 0 {
+                        BankingMode::Rom
+                    } else {
+                        BankingMode::Ram
+                    };
+                }
+                _ => {}
+            },
+            Self::Mbc2 {
+                rom_bank,
+                ram_state,
+            } => {
+                if address <= 0x3FFF {
+                    if (address & 0x0100) == 0 {
+                        *ram_state = enable_from(value);
+                    } else {
+                        *rom_bank = (value & 0x0F).max(1);
+                    }
+                }
+            }
+            Self::Mbc3 {
+                rom_bank,
+                ram_bank,
+                ram_state,
+                rtc_register,
+            } => match address {
+                0x0000..=0x1FFF => *ram_state = enable_from(value),
+                0x2000..=0x3FFF => *rom_bank = (value & 0x7F).max(1),
+                0x4000..=0x5FFF => match value {
+                    0x00..=0x03 => {
+                        *ram_bank = value;
+                        *rtc_register = None;
+                    }
+                    0x08..=0x0C => *rtc_register = Some(value),
+                    _ => {}
+                },
+                0x6000..=0x7FFF => {}
+                _ => {}
+            },
+            Self::Mbc5 {
+                rom_bank,
+                ram_bank,
+                ram_state,
+            } => match address {
+                0x0000..=0x1FFF => *ram_state = enable_from(value),
+                0x2000..=0x2FFF => *rom_bank = (*rom_bank & 0x0100) | u16::from(value),
+                0x3000..=0x3FFF => {
+                    *rom_bank = (*rom_bank & 0x00FF) | (u16::from(value & 0x01) << 8);
+                }
+                0x4000..=0x5FFF => *ram_bank = value & 0x0F,
+                _ => {}
+            },
+        }
+    }
+}
+
 pub struct Mmu {
     pub rom: Vec<u8>,          // ROM 數據 (包含所有銀行)
-    pub wram: [u8; 8192],      // WRAM - 8KB 內部工作 RAM
+    pub wram: Vec<u8>,         // WRAM - CGB 32KB (8 × 4KB banks)；DMG 使用前 8KB
     pub ext_ram: Vec<u8>,      // 外部卡帶 RAM (根據 MBC 分頁)
-    pub vram: Vec<u8>,         // VRAM - 8KB 視訊 RAM
+    pub vram: Vec<u8>,         // VRAM - CGB 16KB (2 × 8KB banks)；DMG 使用 Bank 0
     pub oam: Vec<u8>,          // OAM - 160 位元組物件屬性記憶體
     pub hram: [u8; 127],       // HRAM - 127 位元組高位 RAM
     pub ie: u8,                // 中斷啟用寄存器
@@ -27,13 +233,22 @@ pub struct Mmu {
     pub serial_data: u8,       // 專用的串口數據寄存器 (SB)
     pub serial_control: u8,    // 專用的串口控制寄存器 (SC)
     pub serial_output: String, // 串口輸出緩衝區 (用於測試 ROM)
+    serial_backend: Box<dyn SerialBackend>,
+    serial_cycles_remaining: u16,
+
+    // CGB Banking 與 HDMA 狀態
+    pub console_mode: ConsoleMode,
+    pub speed_mode: SpeedMode,
+    pub speed_switch_armed: bool,
+    pub vram_bank: u8,
+    pub svbk: u8,
+    hdma_src: u16,
+    hdma_dst: u16,
+    hdma_blocks_remaining: u8,
+    hdma_active: bool,
 
     // MBC (Memory Bank Controller) 相關狀態
-    pub mbc_type: u8,
-    pub rom_bank: u16,
-    pub ram_bank: u8,
-    pub ram_state: EnableState,
-    pub banking_mode: u8, // 0 = ROM banking, 1 = RAM banking
+    pub mapper: CartridgeMapper,
 
     io_handler: Option<Box<dyn IoHandler>>,
 
@@ -61,11 +276,11 @@ impl std::fmt::Debug for Mmu {
             .field("serial_data", &self.serial_data)
             .field("serial_control", &self.serial_control)
             .field("serial_output", &self.serial_output)
-            .field("mbc_type", &self.mbc_type)
-            .field("rom_bank", &self.rom_bank)
-            .field("ram_bank", &self.ram_bank)
-            .field("ram_state", &self.ram_state)
-            .field("banking_mode", &self.banking_mode)
+            .field("console_mode", &self.console_mode)
+            .field("speed_mode", &self.speed_mode)
+            .field("vram_bank", &self.vram_bank)
+            .field("svbk", &self.svbk)
+            .field("mapper", &self.mapper)
             .finish_non_exhaustive()
     }
 }
@@ -74,9 +289,9 @@ impl Mmu {
     pub fn new() -> Self {
         Mmu {
             rom: vec![0; 0x8000],
-            wram: [0; 0x2000],
+            wram: vec![0; 0x8000], // 32KB WRAM (8 × 4KB banks)
             ext_ram: Vec::new(),
-            vram: vec![0; 0x2000], // 8KB VRAM
+            vram: vec![0; 0x4000], // 16KB VRAM (2 × 8KB banks)
             oam: vec![0; 0xA0],    // 160 位元組 OAM
             hram: [0; 127],
             ie: 0,
@@ -84,12 +299,20 @@ impl Mmu {
             serial_data: 0,
             serial_control: 0x7E, // SC 預設值
             serial_output: String::new(),
+            serial_backend: Box::new(DisconnectedSerial {}),
+            serial_cycles_remaining: 0,
 
-            mbc_type: 0,
-            rom_bank: 1,
-            ram_bank: 0,
-            ram_state: EnableState::Disabled,
-            banking_mode: 0,
+            console_mode: ConsoleMode::Dmg,
+            speed_mode: SpeedMode::Normal,
+            speed_switch_armed: false,
+            vram_bank: 0,
+            svbk: 1,
+            hdma_src: 0,
+            hdma_dst: 0x8000,
+            hdma_blocks_remaining: 0,
+            hdma_active: false,
+
+            mapper: CartridgeMapper::RomOnly,
 
             io_handler: None,
             ppu: None,
@@ -106,6 +329,133 @@ impl Mmu {
     pub fn set_ppu(&mut self, ppu: *mut Ppu) {
         self.ppu = Some(ppu);
     }
+
+    pub fn set_serial_backend(&mut self, backend: Box<dyn SerialBackend>) {
+        self.serial_cycles_remaining = 0;
+        self.serial_backend = backend;
+    }
+
+    pub fn is_serial_connected(&self) -> bool {
+        self.serial_backend.is_connected()
+    }
+
+    pub fn tick_serial(&mut self, if_reg: &mut u8) {
+        if !self.serial_backend.is_connected() {
+            return;
+        }
+
+        if (self.serial_control & 0x81) == 0x81 {
+            if self.serial_cycles_remaining > 1 {
+                self.serial_cycles_remaining -= 1;
+            } else {
+                self.serial_cycles_remaining = 0;
+                let incoming = self.serial_backend.finish_master_transfer(self.serial_data);
+                self.serial_data = incoming;
+                self.serial_control &= 0x7F;
+                *if_reg |= 0x08;
+            }
+        } else if (self.serial_control & 0x81) == 0x80
+            && let Some(incoming) = self.serial_backend.poll_slave_incoming()
+        {
+            self.serial_data = incoming;
+            self.serial_control &= 0x7F;
+            *if_reg |= 0x08;
+        }
+    }
+
+    pub fn set_console_mode(&mut self, mode: ConsoleMode) {
+        self.console_mode = mode;
+        self.speed_mode = SpeedMode::Normal;
+        self.speed_switch_armed = false;
+        if !mode.is_cgb() {
+            self.vram_bank = 0;
+            self.svbk = 1;
+            self.hdma_active = false;
+            self.hdma_blocks_remaining = 0;
+        }
+    }
+
+    /// 供 `STOP` 指令在 CGB `KEY1` bit 0 已武裝時切換雙倍速模式，回傳是否發生切換。
+    pub fn try_speed_switch(&mut self) -> bool {
+        if !self.console_mode.is_cgb() || !self.speed_switch_armed {
+            return false;
+        }
+        self.speed_mode = match self.speed_mode {
+            SpeedMode::Normal => SpeedMode::Double,
+            SpeedMode::Double => SpeedMode::Normal,
+        };
+        self.speed_switch_armed = false;
+        true
+    }
+
+    /// 供 PPU 依指定 VRAM bank（0 或 1）讀取 0x8000..=0x9FFF，不受 CPU `VBK` 切換影響。
+    pub fn read_vram_bank(&self, bank: u8, address: u16) -> u8 {
+        if !(0x8000..=0x9FFF).contains(&address) {
+            return 0xFF;
+        }
+        let bank_idx = if self.console_mode.is_cgb() {
+            usize::from(bank & 0x01)
+        } else {
+            0
+        };
+        self.vram[(bank_idx * 0x2000) + usize::from(address - 0x8000)]
+    }
+
+    fn wram_index(&self, address: u16) -> usize {
+        let offset = match address {
+            0xC000..=0xDFFF => address - 0xC000,
+            0xE000..=0xFDFF => address - 0xE000,
+            _ => return 0,
+        };
+        if offset < 0x1000 {
+            usize::from(offset)
+        } else {
+            let bank = if self.console_mode.is_cgb() {
+                usize::from((self.svbk & 0x07).max(1))
+            } else {
+                1
+            };
+            (bank * 0x1000) + usize::from(offset - 0x1000)
+        }
+    }
+
+    fn current_vram_index(&self, address: u16) -> usize {
+        let bank = if self.console_mode.is_cgb() {
+            usize::from(self.vram_bank & 0x01)
+        } else {
+            0
+        };
+        (bank * 0x2000) + usize::from(address - 0x8000)
+    }
+
+    fn hdma_copy_block(&mut self) {
+        let src = self.hdma_src & 0xFFF0;
+        let dst = 0x8000 | (self.hdma_dst & 0x1FF0);
+        let bank = if self.console_mode.is_cgb() {
+            usize::from(self.vram_bank & 0x01)
+        } else {
+            0
+        };
+        let vram_offset = (bank * 0x2000) + usize::from(dst - 0x8000);
+        for i in 0..16u16 {
+            let byte = self.read_byte_ppu(src.wrapping_add(i));
+            self.vram[vram_offset + usize::from(i)] = byte;
+        }
+        self.hdma_src = src.wrapping_add(16);
+        self.hdma_dst = 0x8000 | (dst.wrapping_add(16) & 0x1FF0);
+    }
+
+    /// 若 HBlank DMA 啟用，搬移一個 16-byte 區塊；HBlank 期間每次呼叫最多搬移一次。
+    pub fn step_hblank_dma(&mut self) {
+        if !self.console_mode.is_cgb() || !self.hdma_active || self.hdma_blocks_remaining == 0 {
+            return;
+        }
+        self.hdma_copy_block();
+        self.hdma_blocks_remaining -= 1;
+        if self.hdma_blocks_remaining == 0 {
+            self.hdma_active = false;
+        }
+    }
 }
 
 impl Mmu {
@@ -114,33 +464,85 @@ impl Mmu {
         match address {
             0x0000..=0x3FFF => self.rom.get(address as usize).copied().unwrap_or(0xFF), // ROM Bank 0
             0x4000..=0x7FFF => {
-                // ROM Bank 1-N (MBC1)
+                // ROM Bank N
                 if self.rom.is_empty() {
                     return 0xFF;
                 }
-                let bank = if self.mbc_type == 0 { 1 } else { self.rom_bank };
-                let addr = (bank as usize * 0x4000) + (address as usize - 0x4000);
+                let bank = self.mapper.rom_bank();
+                let addr = (bank * 0x4000) + (address as usize - 0x4000);
                 self.rom[addr % self.rom.len()]
             }
-            0x8000..=0x9FFF => self.vram[(address - 0x8000) as usize], // VRAM
+            0x8000..=0x9FFF => self.vram[self.current_vram_index(address)], // VRAM
             0xA000..=0xBFFF => {
                 // 外部 RAM
-                if self.ram_state == EnableState::Enabled && !self.ext_ram.is_empty() {
-                    let addr = (self.ram_bank as usize * 0x2000) + (address as usize - 0xA000);
-                    self.ext_ram[addr % self.ext_ram.len()]
-                } else {
-                    0xFF // 或者 0xFF，取決於硬體行為，通常未連接時回傳 0xFF
+                if self.mapper.ram_state() != EnableState::Enabled || self.ext_ram.is_empty() {
+                    return 0xFF;
+                }
+                match self.mapper {
+                    CartridgeMapper::Mbc2 { .. } => {
+                        let offset = (address as usize) & 0x01FF;
+                        0xF0 | (self.ext_ram[offset % self.ext_ram.len()] & 0x0F)
+                    }
+                    CartridgeMapper::Mbc3 {
+                        rtc_register: Some(_),
+                        ..
+                    } => 0x00,
+                    _ => {
+                        let Some(bank) = self.mapper.effective_ram_bank() else {
+                            return 0xFF;
+                        };
+                        let addr = (bank * 0x2000) + (address as usize - 0xA000);
+                        self.ext_ram[addr % self.ext_ram.len()]
+                    }
                 }
             }
-            0xC000..=0xDFFF => self.wram[(address - 0xC000) as usize], // WRAM
-            0xE000..=0xFDFF => self.wram[(address - 0xE000) as usize], // Echo RAM
-            0xFE00..=0xFE9F => self.oam[(address - 0xFE00) as usize],  // OAM
-            0xFEA0..=0xFEFF => 0xFF,                                   // 未使用區域
+            0xC000..=0xFDFF => self.wram[self.wram_index(address)], // WRAM + Echo RAM
+            0xFE00..=0xFE9F => self.oam[(address - 0xFE00) as usize], // OAM
+            0xFEA0..=0xFEFF => 0xFF,                                // 未使用區域
             0xFF00..=0xFF7F => {
                 match address {
                     0xFF01 => self.serial_data,
                     0xFF02 => self.serial_control | 0x7E,
                     0xFF0F => self.if_reg | 0xE0, // 高 3 位始終為 1
+                    0xFF4D => {
+                        if self.console_mode.is_cgb() {
+                            let speed_bit = if self.speed_mode == SpeedMode::Double {
+                                0x80
+                            } else {
+                                0x00
+                            };
+                            let armed_bit = u8::from(self.speed_switch_armed);
+                            speed_bit | 0x7E | armed_bit
+                        } else {
+                            0xFF
+                        }
+                    }
+                    0xFF4F => {
+                        if self.console_mode.is_cgb() {
+                            0xFE | (self.vram_bank & 0x01)
+                        } else {
+                            0xFF
+                        }
+                    }
+                    0xFF51..=0xFF54 => 0xFF,
+                    0xFF55 => {
+                        if !self.console_mode.is_cgb() {
+                            0xFF
+                        } else if self.hdma_active {
+                            self.hdma_blocks_remaining.saturating_sub(1) & 0x7F
+                        } else if self.hdma_blocks_remaining == 0 {
+                            0xFF
+                        } else {
+                            0x80 | (self.hdma_blocks_remaining.saturating_sub(1) & 0x7F)
+                        }
+                    }
+                    0xFF70 => {
+                        if self.console_mode.is_cgb() {
+                            0xF8 | (self.svbk & 0x07)
+                        } else {
+                            0xFF
+                        }
+                    }
                     _ => {
                         if let Some(ref handler) = self.io_handler {
                             handler.as_ref().read_io(address)
@@ -151,7 +553,7 @@ impl Mmu {
                 }
             } // I/O 寄存器
             0xFF80..=0xFFFE => self.hram[(address - 0xFF80) as usize], // HRAM
-            0xFFFF => self.ie,                                         // IE
+            0xFFFF => self.ie,                                      // IE
         }
     }
 
@@ -219,57 +621,39 @@ impl Mmu {
         }
 
         match address {
-            0x0000..=0x1FFF => {
-                // MBC1: RAM Enable
-                if self.mbc_type == 1 {
-                    self.ram_state = if (value & 0x0F) == 0x0A {
-                        EnableState::Enabled
-                    } else {
-                        EnableState::Disabled
-                    };
-                }
-            }
-            0x2000..=0x3FFF => {
-                // MBC1: ROM Bank Number
-                if self.mbc_type == 1 {
-                    let mut bank = (value & 0x1F) as u16;
-                    if bank == 0 {
-                        bank = 1;
-                    }
-                    self.rom_bank = (self.rom_bank & 0x60) | bank;
-                }
-            }
-            0x4000..=0x5FFF => {
-                // MBC1: RAM Bank Number / Upper ROM Bank Bits
-                if self.mbc_type == 1 {
-                    if self.banking_mode == 0 {
-                        self.rom_bank = (self.rom_bank & 0x1F) | ((value as u16 & 0x03) << 5);
-                    } else {
-                        self.ram_bank = value & 0x03;
-                    }
-                }
-            }
-            0x6000..=0x7FFF => {
-                // MBC1: Banking Mode Select
-                if self.mbc_type == 1 {
-                    self.banking_mode = value & 0x01;
-                }
-            }
+            0x0000..=0x7FFF => self.mapper.write_control(address, value),
             0x8000..=0x9FFF => {
-                self.vram[(address - 0x8000) as usize] = value;
+                let idx = self.current_vram_index(address);
+                self.vram[idx] = value;
             } // VRAM
             0xA000..=0xBFFF => {
                 // 外部 RAM
-                if self.ram_state == EnableState::Enabled && !self.ext_ram.is_empty() {
-                    let addr = (self.ram_bank as usize * 0x2000) + (address as usize - 0xA000);
-                    let len = self.ext_ram.len();
-                    self.ext_ram[addr % len] = value;
+                if self.mapper.ram_state() == EnableState::Enabled && !self.ext_ram.is_empty() {
+                    match self.mapper {
+                        CartridgeMapper::Mbc2 { .. } => {
+                            let len = self.ext_ram.len();
+                            self.ext_ram[(address as usize & 0x01FF) % len] = value & 0x0F;
+                        }
+                        CartridgeMapper::Mbc3 {
+                            rtc_register: Some(_),
+                            ..
+                        } => {}
+                        _ => {
+                            if let Some(bank) = self.mapper.effective_ram_bank() {
+                                let addr = (bank * 0x2000) + (address as usize - 0xA000);
+                                let len = self.ext_ram.len();
+                                self.ext_ram[addr % len] = value;
+                            }
+                        }
+                    }
                 }
             }
-            0xC000..=0xDFFF => self.wram[(address - 0xC000) as usize] = value, // WRAM
-            0xE000..=0xFDFF => self.wram[(address - 0xE000) as usize] = value, // Echo RAM
-            0xFE00..=0xFE9F => self.oam[(address - 0xFE00) as usize] = value,  // OAM
-            0xFEA0..=0xFEFF => {}                                              // 未使用
+            0xC000..=0xFDFF => {
+                let idx = self.wram_index(address);
+                self.wram[idx] = value;
+            } // WRAM + Echo RAM
+            0xFE00..=0xFE9F => self.oam[(address - 0xFE00) as usize] = value, // OAM
+            0xFEA0..=0xFEFF => {}                                             // 未使用
             0xFF00..=0xFF7F => {
                 if address == 0xFF0F {
                     self.if_reg = value | 0xE0;
@@ -279,21 +663,85 @@ impl Mmu {
                 } else if address == 0xFF02 {
                     // Serial Control (SC)
                     self.serial_control = value;
-                    // DMG 只有在 internal clock (bit 0) 且 start (bit 7) 同時為 1 時，
-                    // 才會在本機上完成傳輸並觸發 Serial interrupt。
-                    if (value & 0x81) == 0x81 {
-                        // 捕獲串口輸出 (用於測試 ROM)
-                        let char_byte = self.serial_data;
-                        if (0x20..0x7F).contains(&char_byte) {
-                            self.serial_output.push(char_byte as char);
-                        } else if char_byte == 0x0A {
-                            self.serial_output.push('\n');
+                    if (value & 0x80) == 0 {
+                        self.serial_cycles_remaining = 0;
+                        self.serial_backend.disarm_slave();
+                    } else if (value & 0x81) == 0x81 {
+                        if !self.serial_backend.is_connected() {
+                            // 單機無接線時維持 Blargg 測試 ROM 串口輸出與即時完成行為
+                            let char_byte = self.serial_data;
+                            if (0x20..0x7F).contains(&char_byte) {
+                                self.serial_output.push(char_byte as char);
+                            } else if char_byte == 0x0A {
+                                self.serial_output.push('\n');
+                            }
+                            self.serial_control &= 0x7F;
+                            self.if_reg |= 0x08;
+                            self.serial_data = 0xFF;
+                        } else {
+                            let fast_cgb = self.console_mode.is_cgb() && (value & 0x02) != 0;
+                            self.serial_cycles_remaining = if fast_cgb {
+                                FAST_SERIAL_TRANSFER_CYCLES
+                            } else {
+                                NORMAL_SERIAL_TRANSFER_CYCLES
+                            };
+                            self.serial_backend.disarm_slave();
+                            self.serial_backend.begin_master_transfer(self.serial_data);
                         }
-                        // 模擬傳輸完成：清除 Bit 7 並觸發 Serial 中斷 (Bit 3)
-                        self.serial_control &= 0x7F;
-                        self.if_reg |= 0x08;
-                        // 模擬沒連接設備時，讀取回來的數據會是 0xFF
-                        self.serial_data = 0xFF;
+                    } else {
+                        // External Clock (bit 0 = 0, bit 7 = 1)：等待對端 Master 發起交換
+                        self.serial_cycles_remaining = 0;
+                        if self.serial_backend.is_connected() {
+                            self.serial_backend.arm_slave(self.serial_data);
+                        }
+                    }
+                } else if address == 0xFF4D {
+                    if self.console_mode.is_cgb() {
+                        self.speed_switch_armed = (value & 0x01) != 0;
+                    }
+                } else if address == 0xFF4F {
+                    if self.console_mode.is_cgb() {
+                        self.vram_bank = value & 0x01;
+                    }
+                } else if (0xFF51..=0xFF55).contains(&address) {
+                    if self.console_mode.is_cgb() {
+                        match address {
+                            0xFF51 => {
+                                self.hdma_src = (self.hdma_src & 0x00FF) | (u16::from(value) << 8);
+                            }
+                            0xFF52 => {
+                                self.hdma_src = (self.hdma_src & 0xFF00) | u16::from(value & 0xF0);
+                            }
+                            0xFF53 => {
+                                self.hdma_dst = 0x8000
+                                    | (self.hdma_dst & 0x00FF)
+                                    | (u16::from(value & 0x1F) << 8);
+                            }
+                            0xFF54 => {
+                                self.hdma_dst =
+                                    0x8000 | (self.hdma_dst & 0x1F00) | u16::from(value & 0xF0);
+                            }
+                            0xFF55 => {
+                                if self.hdma_active && (value & 0x80) == 0 {
+                                    self.hdma_active = false;
+                                } else if (value & 0x80) == 0 {
+                                    let blocks = usize::from(value & 0x7F) + 1;
+                                    for _ in 0..blocks {
+                                        self.hdma_copy_block();
+                                    }
+                                    self.hdma_active = false;
+                                    self.hdma_blocks_remaining = 0;
+                                } else {
+                                    self.hdma_active = true;
+                                    self.hdma_blocks_remaining = (value & 0x7F) + 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if address == 0xFF70 {
+                    if self.console_mode.is_cgb() {
+                        self.svbk = value & 0x07;
                     }
                 } else if address == 0xFF46 {
                     // 執行 OAM DMA 傳輸
@@ -311,7 +759,7 @@ impl Mmu {
                 }
             } // I/O 寄存器
             0xFF80..=0xFFFE => self.hram[(address - 0xFF80) as usize] = value, // HRAM
-            0xFFFF => self.ie = value,                                         // IE
+            0xFFFF => self.ie = value,                                        // IE
         }
     }
 
@@ -464,28 +912,20 @@ impl Mmu {
 
         // 重新分配 self.rom 以處理不同大小的 ROM (MBC)，並重置分頁與外部 RAM 狀態
         self.rom = rom_data;
-        self.mbc_type = 0;
-        self.rom_bank = 1;
-        self.ram_bank = 0;
-        self.ram_state = EnableState::Disabled;
-        self.banking_mode = 0;
+        self.mapper = CartridgeMapper::from_cartridge_type(self.rom[0x147]);
         self.ext_ram.clear();
 
-        // 檢查 MBC 與 RAM 大小
-        match self.rom[0x147] {
-            1..=3 => self.mbc_type = 1,       // MBC1
-            5..=6 => self.mbc_type = 2,       // MBC2
-            0x0F..=0x13 => self.mbc_type = 3, // MBC3
-            _ => self.mbc_type = 0,
-        }
-
-        let ram_size = match self.rom[0x149] {
-            0x01 => 2 * 1024,
-            0x02 => 8 * 1024,
-            0x03 => 32 * 1024,
-            0x04 => 128 * 1024,
-            0x05 => 64 * 1024,
-            _ => 0,
+        let ram_size = if matches!(self.mapper, CartridgeMapper::Mbc2 { .. }) {
+            512
+        } else {
+            match self.rom[0x149] {
+                0x01 => 2 * 1024,
+                0x02 => 8 * 1024,
+                0x03 => 32 * 1024,
+                0x04 => 128 * 1024,
+                0x05 => 64 * 1024,
+                _ => 0,
+            }
         };
 
         if ram_size > 0 {
@@ -599,5 +1039,161 @@ mod tests {
         assert_eq!(loaded.ext_ram[1], 0x99);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mbc5_supports_9bit_rom_bank_zero_bank_and_ram_banks() {
+        let mut mmu = Mmu::new();
+        // 300 個 ROM bank（驗證 9-bit bank >= 256）與 32KB RAM（4 個 8KB bank）
+        let mut rom = vec![0u8; 300 * 0x4000];
+        rom[0x147] = 0x1B; // MBC5 + RAM + BATTERY
+        rom[0x149] = 0x03; // 32KB RAM
+        rom[0x0000] = 0xA0; // bank 0
+        rom[0x4000] = 0xA1; // bank 1
+        rom[260 * 0x4000] = 0xF4; // bank 260 (0x104)
+
+        mmu.load_rom_from_bytes(rom).unwrap();
+
+        // MBC5 允許在 0x4000..=0x7FFF 選取 bank 0
+        mmu.write_byte(0x2000, 0x00);
+        assert_eq!(mmu.read_byte(0x4000), 0xA0);
+
+        // 切換到 bank 260 (low=0x04, high=0x01)
+        mmu.write_byte(0x2000, 0x04);
+        mmu.write_byte(0x3000, 0x01);
+        assert_eq!(mmu.read_byte(0x4000), 0xF4);
+
+        // 啟用並切換 RAM bank 2
+        mmu.write_byte(0x0000, 0x0A);
+        mmu.write_byte(0x4000, 0x02);
+        mmu.write_byte(0xA000, 0x5C);
+        mmu.write_byte(0x4000, 0x00);
+        assert_eq!(mmu.read_byte(0xA000), 0x00);
+        mmu.write_byte(0x4000, 0x02);
+        assert_eq!(mmu.read_byte(0xA000), 0x5C);
+    }
+
+    #[test]
+    fn mbc3_switches_rom_ram_banks_and_isolates_rtc_selection() {
+        let mut mmu = Mmu::new();
+        let mut rom = vec![0u8; 4 * 0x4000];
+        rom[0x147] = 0x13; // MBC3 + RAM + BATTERY
+        rom[0x149] = 0x03; // 32KB RAM
+        rom[0x4000] = 0x11;
+        rom[3 * 0x4000] = 0x33;
+
+        mmu.load_rom_from_bytes(rom).unwrap();
+
+        // 寫 0 視為 bank 1
+        mmu.write_byte(0x2000, 0x00);
+        assert_eq!(mmu.read_byte(0x4000), 0x11);
+
+        mmu.write_byte(0x2000, 0x03);
+        assert_eq!(mmu.read_byte(0x4000), 0x33);
+
+        mmu.write_byte(0x0000, 0x0A);
+        mmu.write_byte(0x4000, 0x01);
+        mmu.write_byte(0xA000, 0x77);
+        assert_eq!(mmu.read_byte(0xA000), 0x77);
+
+        // 切至 RTC 暫存器時不得覆寫或讀取一般外部 RAM
+        mmu.write_byte(0x4000, 0x08);
+        mmu.write_byte(0xA000, 0x99);
+        assert_eq!(mmu.read_byte(0xA000), 0x00);
+
+        mmu.write_byte(0x4000, 0x01);
+        assert_eq!(mmu.read_byte(0xA000), 0x77);
+    }
+
+    #[test]
+    fn mbc2_masks_internal_ram_nibbles_and_uses_bit8_for_control() {
+        let mut mmu = Mmu::new();
+        let mut rom = vec![0u8; 4 * 0x4000];
+        rom[0x147] = 0x06; // MBC2 + BATTERY
+        rom[2 * 0x4000] = 0x22;
+
+        mmu.load_rom_from_bytes(rom).unwrap();
+
+        mmu.write_byte(0x0000, 0x0A); // bit 8 == 0 -> RAM enable
+        mmu.write_byte(0x2100, 0x02); // bit 8 == 1 -> ROM bank 2
+        assert_eq!(mmu.read_byte(0x4000), 0x22);
+
+        mmu.write_byte(0xA005, 0xFF);
+        assert_eq!(mmu.read_byte(0xA005), 0xFF);
+        mmu.write_byte(0xA005, 0x3A);
+        assert_eq!(mmu.read_byte(0xA005), 0xFA);
+    }
+
+    #[test]
+    fn cgb_vram_and_wram_banking_switches_banks_independently() {
+        let mut mmu = Mmu::new();
+        mmu.set_console_mode(super::ConsoleMode::Cgb { dmg_compat: false });
+
+        // VRAM bank 0 vs bank 1 (VBK 0xFF4F)
+        mmu.write_byte(0xFF4F, 0x00);
+        mmu.write_byte(0x8000, 0x11);
+        mmu.write_byte(0xFF4F, 0x01);
+        mmu.write_byte(0x8000, 0x22);
+
+        assert_eq!(mmu.read_vram_bank(0, 0x8000), 0x11);
+        assert_eq!(mmu.read_vram_bank(1, 0x8000), 0x22);
+        assert_eq!(mmu.read_byte(0xFF4F), 0xFF);
+        mmu.write_byte(0xFF4F, 0x00);
+        assert_eq!(mmu.read_byte(0xFF4F), 0xFE);
+        assert_eq!(mmu.read_byte(0x8000), 0x11);
+
+        // WRAM bank 1..=7 (SVBK 0xFF70)，寫 0 視同 bank 1
+        mmu.write_byte(0xC000, 0xAA); // bank 0 fixed
+        mmu.write_byte(0xFF70, 0x00);
+        mmu.write_byte(0xD000, 0x11);
+        mmu.write_byte(0xFF70, 0x03);
+        mmu.write_byte(0xD000, 0x33);
+
+        assert_eq!(mmu.read_byte(0xC000), 0xAA);
+        assert_eq!(mmu.read_byte(0xD000), 0x33);
+        assert_eq!(mmu.read_byte(0xF000), 0x33); // Echo RAM mirrors D000 bank 3
+        mmu.write_byte(0xFF70, 0x01);
+        assert_eq!(mmu.read_byte(0xD000), 0x11);
+    }
+
+    #[test]
+    fn cgb_gdma_and_hblank_dma_transfer_and_abort() {
+        let mut mmu = Mmu::new();
+        mmu.set_console_mode(super::ConsoleMode::Cgb { dmg_compat: false });
+
+        // 來源 WRAM 0xC100..0xC120 (2 blocks = 32 bytes)
+        for i in 0..32u8 {
+            mmu.write_byte(0xC100 + u16::from(i), 0x50 + i);
+        }
+
+        // GDMA 至 VRAM bank 1 0x8200
+        mmu.write_byte(0xFF4F, 0x01);
+        mmu.write_byte(0xFF51, 0xC1);
+        mmu.write_byte(0xFF52, 0x00);
+        mmu.write_byte(0xFF53, 0x02);
+        mmu.write_byte(0xFF54, 0x00);
+        mmu.write_byte(0xFF55, 0x01); // 2 blocks GDMA
+
+        assert_eq!(mmu.read_byte(0xFF55), 0xFF);
+        assert_eq!(mmu.read_vram_bank(1, 0x8200), 0x50);
+        assert_eq!(mmu.read_vram_bank(1, 0x821F), 0x6F);
+
+        // HBlank DMA 2 blocks 後中止
+        mmu.write_byte(0xFF51, 0xC1);
+        mmu.write_byte(0xFF52, 0x00);
+        mmu.write_byte(0xFF53, 0x03);
+        mmu.write_byte(0xFF54, 0x00);
+        mmu.write_byte(0xFF55, 0x81); // bit 7=1, 2 blocks HBlank DMA
+
+        assert_eq!(mmu.read_byte(0xFF55), 0x01);
+        mmu.step_hblank_dma();
+        assert_eq!(mmu.read_vram_bank(1, 0x830F), 0x5F);
+        assert_eq!(mmu.read_byte(0xFF55), 0x00);
+
+        // 寫 bit 7=0 中止剩餘 1 block
+        mmu.write_byte(0xFF55, 0x00);
+        assert_eq!(mmu.read_byte(0xFF55), 0x80);
+        mmu.step_hblank_dma();
+        assert_eq!(mmu.read_vram_bank(1, 0x8310), 0x00);
     }
 }

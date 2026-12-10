@@ -3,7 +3,7 @@
 use crate::apu::Apu;
 use crate::cpu::{Cpu, CpuState, InterruptMasterState, OPCODES, Opcode};
 use crate::joypad::Joypad;
-use crate::mmu::{IoHandler, Mmu};
+use crate::mmu::{IoHandler, Mmu, SpeedMode};
 use crate::ppu::Ppu;
 use crate::timer::Timer;
 
@@ -162,7 +162,7 @@ impl IoHandler for GameBoyIoWrapper {
                     .apu
                     .as_ref()
                     .map_or(0, |apu| apu.read_register(address)),
-                0xFF40..=0xFF4B => self
+                0xFF40..=0xFF4B | 0xFF68..=0xFF6C => self
                     .ppu
                     .as_ref()
                     .map_or(0, |ppu| ppu.read_register(address)),
@@ -190,7 +190,7 @@ impl IoHandler for GameBoyIoWrapper {
                 0xFF10..=0xFF3F => write_if_present(self.apu, |apu| {
                     apu.write_register(address, value);
                 }),
-                0xFF40..=0xFF4B => write_if_present(self.ppu, |ppu| {
+                0xFF40..=0xFF4B | 0xFF68..=0xFF6C => write_if_present(self.ppu, |ppu| {
                     ppu.write_register(address, value, interrupt_flags);
                 }),
                 _ => {}
@@ -199,8 +199,43 @@ impl IoHandler for GameBoyIoWrapper {
     }
 }
 
+/// 模擬器硬體執行模式（DMG / CGB）。
+///
+/// 於 ROM 載入邊界依 header `0x0143` 解析一次，避免在核心各處散落無關聯的 `bool` 旗標。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConsoleMode {
+    #[default]
+    Dmg,
+    Cgb {
+        dmg_compat: bool,
+    },
+}
+
+impl ConsoleMode {
+    /// 依 ROM header `0x0143`（CGB flag）解析目標執行模式。
+    ///
+    /// `enable_cgb_for_dual_mode` 為 `false` 時，支援雙模式的 `0x80` ROM
+    /// 仍以 DMG 模式執行（在 CGB 記憶體與色彩管線完成前避免誤切換）。
+    pub fn from_cgb_flag(cgb_flag: u8, enable_cgb_for_dual_mode: bool) -> Self {
+        match cgb_flag {
+            0xC0 => Self::Cgb { dmg_compat: false },
+            0x80 if enable_cgb_for_dual_mode => Self::Cgb { dmg_compat: false },
+            _ => Self::Dmg,
+        }
+    }
+
+    pub fn is_cgb(self) -> bool {
+        matches!(self, Self::Cgb { .. })
+    }
+
+    pub fn is_dmg_quirks_enabled(self) -> bool {
+        matches!(self, Self::Dmg)
+    }
+}
+
 #[derive(Debug)]
 pub struct GameBoy {
+    pub console_mode: ConsoleMode,
     pub cpu: Cpu,
     pub mmu: Mmu,
     pub ppu: Ppu,
@@ -208,11 +243,13 @@ pub struct GameBoy {
     pub timer: Timer,
     pub joypad: Joypad,
     pub cycles: u64,
+    double_speed_half_tick: bool,
 }
 
 impl GameBoy {
     pub fn new() -> Box<Self> {
         let mut gb = Box::new(GameBoy {
+            console_mode: ConsoleMode::Dmg,
             cpu: Cpu::new(),
             mmu: Mmu::new(),
             ppu: Ppu::new(),
@@ -220,6 +257,7 @@ impl GameBoy {
             timer: Timer::new(),
             joypad: Joypad::new(),
             cycles: 0,
+            double_speed_half_tick: false,
         });
 
         // 設置 I/O 處理器
@@ -243,32 +281,68 @@ impl GameBoy {
         gb
     }
 
-    // 載入 ROM
+    /// 套用指定硬體模式至各子系統（開機暫存器與 DMG 專屬怪癖開關）。
+    pub fn apply_console_mode(&mut self, mode: ConsoleMode) {
+        self.console_mode = mode;
+        self.double_speed_half_tick = false;
+        self.cpu.reset_for_mode(mode);
+        self.mmu.set_console_mode(mode);
+        self.ppu.set_console_mode(mode);
+        self.apu.set_dmg_wave_quirks(mode.is_dmg_quirks_enabled());
+    }
+
+    // 載入 ROM（App 端預設對 0x80 雙模式 ROM 啟用 CGB 彩色模式）
     pub fn load_rom(&mut self, path: &str) -> Result<(), GameBoyError> {
         let bytes = std::fs::read(path).map_err(|source| GameBoyError::RomLoad {
             path: path.to_string(),
             source: Box::new(source),
         })?;
 
-        self.mmu
-            .load_rom_from_bytes(bytes)
-            .map_err(|source| GameBoyError::RomLoad {
-                path: path.to_string(),
-                source,
-            })?;
-
-        Ok(())
+        self.load_rom_from_bytes_with_label(bytes, path, true)
     }
 
     pub fn load_rom_from_bytes(&mut self, bytes: Vec<u8>) -> Result<(), GameBoyError> {
+        self.load_rom_from_bytes_with_label(bytes, "Memory Buffer", true)
+    }
+
+    pub fn load_rom_from_bytes_with_cgb_preference(
+        &mut self,
+        bytes: Vec<u8>,
+        enable_cgb_for_dual_mode: bool,
+    ) -> Result<(), GameBoyError> {
+        self.load_rom_from_bytes_with_label(bytes, "Memory Buffer", enable_cgb_for_dual_mode)
+    }
+
+    fn load_rom_from_bytes_with_label(
+        &mut self,
+        bytes: Vec<u8>,
+        label: &str,
+        enable_cgb_for_dual_mode: bool,
+    ) -> Result<(), GameBoyError> {
         self.mmu
             .load_rom_from_bytes(bytes)
-            .map_err(|e| GameBoyError::RomLoad {
-                path: "Memory Buffer".to_string(),
-                source: e,
+            .map_err(|source| GameBoyError::RomLoad {
+                path: label.to_string(),
+                source,
             })?;
 
+        let cgb_flag = self.mmu.rom.get(0x143).copied().unwrap_or(0);
+        let mode = ConsoleMode::from_cgb_flag(cgb_flag, enable_cgb_for_dual_mode);
+        self.apply_console_mode(mode);
         Ok(())
+    }
+
+    pub fn set_serial_backend(&mut self, backend: Box<dyn crate::serial::SerialBackend>) {
+        self.mmu.set_serial_backend(backend);
+    }
+
+    pub fn disconnect_serial(&mut self) {
+        self.mmu
+            .set_serial_backend(Box::new(crate::serial::DisconnectedSerial {}));
+    }
+
+    pub fn is_serial_connected(&self) -> bool {
+        self.mmu.is_serial_connected()
     }
 
     pub fn step_frame(&mut self) {
@@ -284,28 +358,32 @@ impl GameBoy {
 
     // 執行到一幀完成（進入 VBlank）為止，確保畫面呈現穩定
     pub fn run_frame(&mut self) {
-        const CYCLES_PER_FRAME: u32 = 70_224;
-        const MAX_FRAME_CYCLES: u32 = CYCLES_PER_FRAME * 2;
+        const BASE_CYCLES_PER_FRAME: u32 = 70_224;
+        const MAX_BASE_FRAME_CYCLES: u32 = BASE_CYCLES_PER_FRAME * 2;
 
         // 清掉上一幀可能殘留的 ready
         let _ = self.ppu.take_frame_ready();
 
-        let mut frame_cycles: u32 = 0;
+        let mut base_frame_cycles: u32 = 0;
 
         // 以「進入 VBlank 的升緣」作為幀完成訊號：不會被指令邊界漏掉。
-        // 若 ROM 關閉 LCD 或反覆開關導致長時間無 VBlank，以週期上限防止無限迴圈。
+        // 雙倍速下 CPU T-cycle 為 PPU 的兩倍，預算以 4.194 MHz 基準週期計算避免提早截斷幀。
         loop {
+            let speed_div = match self.mmu.speed_mode {
+                SpeedMode::Normal => 1,
+                SpeedMode::Double => 2,
+            };
             let cycles = self.step_cpu_with_timing();
             self.cycles = self.cycles.saturating_add(u64::from(cycles));
-            frame_cycles = frame_cycles.saturating_add(cycles);
+            base_frame_cycles = base_frame_cycles.saturating_add(cycles / speed_div);
 
             if self.ppu.take_frame_ready() {
                 break;
             }
 
             let lcd_disabled = (self.ppu.lcdc & 0x80) == 0;
-            if (lcd_disabled && frame_cycles >= CYCLES_PER_FRAME)
-                || frame_cycles >= MAX_FRAME_CYCLES
+            if (lcd_disabled && base_frame_cycles >= BASE_CYCLES_PER_FRAME)
+                || base_frame_cycles >= MAX_BASE_FRAME_CYCLES
             {
                 break;
             }
@@ -329,8 +407,9 @@ impl GameBoy {
         self.consume_external_interrupts();
 
         // 2. 16-bit INC/DEC 會在 IDU 內部把暫存器值直接放到位址匯流排；
-        //    若值落在 OAM 範圍且 PPU 正在 mode 2，會觸發 OAM corruption bug。
-        if let Some(value) = self.peek_inc_dec_rr()
+        //    若值落在 OAM 範圍且 PPU 正在 mode 2，DMG 硬體會觸發 OAM corruption bug。
+        if self.console_mode.is_dmg_quirks_enabled()
+            && let Some(value) = self.peek_inc_dec_rr()
             && (0xFE00..=0xFEFF).contains(&value)
         {
             let mut if_reg = self.mmu.read_byte(0xFF0F);
@@ -351,7 +430,11 @@ impl GameBoy {
 
         // 3. POP/PUSH/LD A,(HL±) 在指令內部有多個 OAM 匯流排事件，
         //    依硬體 cycle 逐一觸發（read/write corruption）。
-        let oam_events = self.oam_events_for_next_instruction();
+        let oam_events = if self.console_mode.is_dmg_quirks_enabled() {
+            self.oam_events_for_next_instruction()
+        } else {
+            Vec::new()
+        };
         if !oam_events.is_empty() {
             let mut if_reg = self.mmu.read_byte(0xFF0F);
             let mut consumed = 0u32;
@@ -444,12 +527,27 @@ impl GameBoy {
         cycles
     }
 
-    // 補週期：PPU / Timer / APU 每個 T-cycle 各 tick 一次
+    // 補週期：Timer 跟隨 CPU 時脈；PPU / APU 在 CGB 雙倍速下維持 4.194 MHz 原速（每 2 CPU T-cycle 推進一次）
     fn tick_components(&mut self, cycles: u32, if_reg: &mut u8) {
         for _cycle in 0..cycles {
-            self.ppu.tick(&self.mmu, if_reg);
             self.timer.tick(if_reg);
-            self.apu.tick();
+
+            let tick_base_rate = match self.mmu.speed_mode {
+                SpeedMode::Normal => true,
+                SpeedMode::Double => {
+                    self.double_speed_half_tick = !self.double_speed_half_tick;
+                    !self.double_speed_half_tick
+                }
+            };
+
+            if tick_base_rate {
+                self.mmu.tick_serial(if_reg);
+                self.ppu.tick(&self.mmu, if_reg);
+                if self.ppu.take_entered_hblank() && self.cpu.state != CpuState::Halted {
+                    self.mmu.step_hblank_dma();
+                }
+                self.apu.tick();
+            }
         }
     }
 
@@ -652,5 +750,162 @@ mod tests {
         let second_frame_delta = gameboy.cycles - first_frame_cycles;
         // 後續每幀 154 * 456 = 70,224 T-cycles
         assert!((70_224..=70_248).contains(&second_frame_delta));
+    }
+
+    #[test]
+    fn console_mode_parses_cgb_flag_and_sets_post_boot_registers() {
+        assert_eq!(
+            super::ConsoleMode::from_cgb_flag(0x00, true),
+            super::ConsoleMode::Dmg
+        );
+        assert_eq!(
+            super::ConsoleMode::from_cgb_flag(0x80, false),
+            super::ConsoleMode::Dmg
+        );
+        assert_eq!(
+            super::ConsoleMode::from_cgb_flag(0x80, true),
+            super::ConsoleMode::Cgb { dmg_compat: false }
+        );
+        assert_eq!(
+            super::ConsoleMode::from_cgb_flag(0xC0, false),
+            super::ConsoleMode::Cgb { dmg_compat: false }
+        );
+
+        let mut gameboy = GameBoy::new();
+        let mut rom = vec![0x00u8; 0x8000];
+        rom[0x0143] = 0xC0;
+        gameboy.load_rom_from_bytes(rom).unwrap();
+
+        assert_eq!(
+            gameboy.console_mode,
+            super::ConsoleMode::Cgb { dmg_compat: false }
+        );
+        assert!(gameboy.console_mode.is_cgb());
+        assert!(!gameboy.console_mode.is_dmg_quirks_enabled());
+        assert_eq!(gameboy.cpu.a(), 0x11);
+    }
+
+    #[test]
+    fn cgb_mode_skips_dmg_oam_corruption_on_inc_hl() {
+        let setup_oam_test = |cgb_flag: u8| {
+            let mut gameboy = GameBoy::new();
+            let mut rom = vec![0x00u8; 0x8000];
+            rom[0x0143] = cgb_flag;
+            rom[0x0100] = 0x23; // INC HL
+            gameboy.load_rom_from_bytes(rom).unwrap();
+
+            gameboy.cpu.set_hl(0xFE00);
+            gameboy.ppu.dots = 4;
+            gameboy.mmu.oam[0x08..0x18].copy_from_slice(&[
+                0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // row 0x08
+                0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x12, 0x34, // row 0x10
+            ]);
+
+            gameboy.step_cpu_with_timing();
+            gameboy.mmu.oam[0x10..0x18].to_vec()
+        };
+
+        let dmg_row = setup_oam_test(0x00);
+        let cgb_row = setup_oam_test(0xC0);
+
+        assert_ne!(
+            dmg_row,
+            vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x12, 0x34]
+        );
+        assert_eq!(
+            cgb_row,
+            vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x12, 0x34]
+        );
+    }
+
+    #[test]
+    fn cgb_key1_stop_switches_double_speed_and_keeps_ppu_at_base_rate() {
+        let mut gameboy = GameBoy::new();
+        let mut rom = vec![0x00u8; 0x8000];
+        rom[0x0143] = 0xC0;
+        // 0x0100: STOP 0x00 (0x10 0x00), 0x0102: NOP (0x00)
+        rom[0x0100] = 0x10;
+        rom[0x0101] = 0x00;
+        rom[0x0102] = 0x00;
+        gameboy.load_rom_from_bytes(rom).unwrap();
+
+        assert_eq!(gameboy.mmu.read_byte(0xFF4D), 0x7E);
+        gameboy.mmu.write_byte(0xFF4D, 0x01);
+        assert_eq!(gameboy.mmu.read_byte(0xFF4D), 0x7F);
+
+        // STOP 切換到雙倍速並清除 bit 0
+        gameboy.step_cpu_with_timing();
+        assert_eq!(gameboy.mmu.speed_mode, super::SpeedMode::Double);
+        assert_eq!(gameboy.mmu.read_byte(0xFF4D), 0xFE);
+
+        // 雙倍速下執行 1 個 NOP (4 CPU T-cycles)：Timer (DIV) 前進 4，PPU dots 只前進 2
+        let div_before = gameboy.timer.div;
+        let dots_before = gameboy.ppu.dots;
+        gameboy.step_cpu_with_timing();
+
+        assert_eq!(gameboy.timer.div.wrapping_sub(div_before), 4);
+        assert_eq!(gameboy.ppu.dots.wrapping_sub(dots_before), 2);
+    }
+
+    #[test]
+    fn dual_mode_rom_defaults_to_cgb_and_respects_explicit_dmg_preference() {
+        let mut rom = vec![0x00u8; 0x8000];
+        rom[0x0143] = 0x80;
+
+        let mut app_gb = GameBoy::new();
+        app_gb.load_rom_from_bytes(rom.clone()).unwrap();
+        assert_eq!(
+            app_gb.console_mode,
+            super::ConsoleMode::Cgb { dmg_compat: false }
+        );
+        assert_eq!(app_gb.cpu.a(), 0x11);
+
+        let mut dmg_gb = GameBoy::new();
+        dmg_gb
+            .load_rom_from_bytes_with_cgb_preference(rom, false)
+            .unwrap();
+        assert_eq!(dmg_gb.console_mode, super::ConsoleMode::Dmg);
+        assert_eq!(dmg_gb.cpu.a(), 0x01);
+    }
+
+    #[test]
+    fn dual_gameboy_instances_exchange_serial_bytes_over_local_link() {
+        use crate::serial::{LocalDualLink, NORMAL_SERIAL_TRANSFER_CYCLES};
+
+        let mut master_gb = GameBoy::new();
+        let mut slave_gb = GameBoy::new();
+        let (master_link, slave_link) = LocalDualLink::pair();
+        master_gb.set_serial_backend(Box::new(master_link));
+        slave_gb.set_serial_backend(Box::new(slave_link));
+
+        let mut master_rom = vec![0x00u8; 0x8000];
+        // 0x0100: LD A, 0x42; LDH (0x01), A; LD A, 0x81; LDH (0x02), A; JR -2
+        master_rom[0x0100..0x010C]
+            .copy_from_slice(&[0x3E, 0x42, 0xE0, 0x01, 0x3E, 0x81, 0xE0, 0x02, 0x18, 0xFE, 0, 0]);
+
+        let mut slave_rom = vec![0x00u8; 0x8000];
+        // 0x0100: LD A, 0x99; LDH (0x01), A; LD A, 0x80; LDH (0x02), A; JR -2
+        slave_rom[0x0100..0x010C]
+            .copy_from_slice(&[0x3E, 0x99, 0xE0, 0x01, 0x3E, 0x80, 0xE0, 0x02, 0x18, 0xFE, 0, 0]);
+
+        master_gb.load_rom_from_bytes(master_rom).unwrap();
+        slave_gb.load_rom_from_bytes(slave_rom).unwrap();
+
+        // Slave 先執行幾條指令進入 SC=0x80 待機，接著兩台推進完整 4,096 T-cycles
+        slave_gb.run_instructions(10);
+        master_gb.run_instructions(4);
+        assert_eq!(master_gb.mmu.read_byte(0xFF02) & 0x80, 0x80);
+
+        while master_gb.cycles < u64::from(NORMAL_SERIAL_TRANSFER_CYCLES) + 200 {
+            master_gb.run_instructions(1);
+            slave_gb.run_instructions(1);
+        }
+
+        assert_eq!(master_gb.mmu.read_byte(0xFF02) & 0x80, 0x00);
+        assert_eq!(slave_gb.mmu.read_byte(0xFF02) & 0x80, 0x00);
+        assert_eq!(master_gb.mmu.read_byte(0xFF01), 0x99);
+        assert_eq!(slave_gb.mmu.read_byte(0xFF01), 0x42);
+        assert_eq!(master_gb.mmu.read_byte(0xFF0F) & 0x08, 0x08);
+        assert_eq!(slave_gb.mmu.read_byte(0xFF0F) & 0x08, 0x08);
     }
 }
